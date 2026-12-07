@@ -1,12 +1,14 @@
 [简体中文](README.md) · **English**
 
-# passport-td
+# passport-yd
 
-## Fetal Movement Tracker
+## Yundong (孕动)
 
-By [lydanne](https://github.com/lydanne) · [Application source](https://github.com/Lydanne/passport-td/tree/main)
+By [lydanne](https://github.com/lydanne) · [Application source](https://github.com/Lydanne/passport-yd)
 
-An offline fetal movement tracker for the FoloToy AI Passport, using its 240×320 display and three function buttons. Each short press of OK on the home screen records a movement with a timestamp to the second. The device stores records in its own flash and can send a backup directly to a phone or computer through a temporary hotspot.
+Yundong is an offline tracker for FoloToy AI Passport. The current baseline records, analyzes, and backs up fetal movement entries. The next development step adds contraction timing, history, and statistics. [Baseline source · Fetal Movement Tracker v0.5.2](https://github.com/Lydanne/passport-td/tree/v0.5.2-passport-td)
+
+The current fetal movement screens use the device's 240×320 display and three function buttons. A short press of OK on the home screen records a movement with a timestamp to the second. The device stores entries in its own flash and can send a backup directly to a phone or computer through a temporary hotspot.
 
 ![Fetal Movement Tracker screens for the home page, today's analysis, seven-day trend, hourly distribution and entry details](docs/assets/fetal-movement-preview.png)
 
@@ -90,11 +92,11 @@ The device keeps up to 4,096 entries. When full, each new entry replaces the ear
 
 The target is a FoloToy AI Passport with an ESP32-C3 and 8 MB of flash. Install and activate ESP-IDF 5.5.3, then build from the main branch. [ESP-IDF setup guide](docs/development/engineering/environment-setup.md)
 
-GitHub Releases provides the complete firmware and version notes. [Download firmware](https://github.com/Lydanne/passport-td/releases/latest)
+Complete firmware images and release notes will be available on GitHub as versions are released. [Firmware releases](https://github.com/Lydanne/passport-yd/releases)
 
 ```sh
-git clone https://github.com/Lydanne/passport-td.git
-cd passport-td
+git clone https://github.com/Lydanne/passport-yd.git
+cd passport-yd
 ./tools/validate.sh
 ```
 

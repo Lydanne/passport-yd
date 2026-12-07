@@ -1,12 +1,14 @@
 **简体中文** · [English](README.en.md)
 
-# passport-td
+# passport-yd
 
-## 胎动助手
+## 孕动
 
-作者 [lydanne](https://github.com/lydanne) · [作品源码](https://github.com/Lydanne/passport-td/tree/main)
+作者 [lydanne](https://github.com/lydanne) · [作品源码](https://github.com/Lydanne/passport-yd)
 
-运行在 FoloToy AI Passport 上的离线胎动记录器，使用原机 240×320 屏幕和三颗功能键。每次在首页短按中键记录一笔，时间精确到秒。数据写入设备 Flash，可通过临时热点把备份直接传给手机或电脑。
+「孕动」是为 FoloToy AI Passport 开发的离线记录项目。当前基线提供胎动记录、统计与备份，下一步加入宫缩计时、记录与统计。 [基线来源 · 胎动助手 v0.5.2](https://github.com/Lydanne/passport-td/tree/v0.5.2-passport-td)
+
+现有胎动页面使用设备的 240×320 屏幕和三颗功能键。首页短按中键记录一笔，时间精确到秒。记录写入设备 Flash，可通过临时热点把备份直接传给手机或电脑。
 
 ![胎动助手的首页、今日分析、七日趋势、时段分布和记录明细](docs/assets/fetal-movement-preview.png)
 
@@ -90,11 +92,11 @@ _界面预览中的记录和参考次数均为示例。_
 
 目标硬件为 ESP32-C3、8 MB Flash 的 FoloToy AI Passport。安装并激活 ESP-IDF 5.5.3 后，从主分支构建。 [ESP-IDF 环境设置](docs/development/engineering/environment-setup.zh_CN.md)
 
-可从 GitHub 下载完整固件和查看版本说明。 [下载固件](https://github.com/Lydanne/passport-td/releases/latest)
+发布后的完整固件和版本说明可在 GitHub 查看。 [固件发布页](https://github.com/Lydanne/passport-yd/releases)
 
 ```sh
-git clone https://github.com/Lydanne/passport-td.git
-cd passport-td
+git clone https://github.com/Lydanne/passport-yd.git
+cd passport-yd
 ./tools/validate.sh
 ```
 
