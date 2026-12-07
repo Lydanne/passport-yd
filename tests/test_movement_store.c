@@ -235,9 +235,9 @@ static esp_err_t reboot(void)
 static void test_atomic_import(void)
 {
     assert(reboot() == ESP_OK);
-    assert(movement_store_append(&log, 20) == ESP_OK);
+    assert(movement_store_append(&log, (movement_record_t){.stamp = 20}) == ESP_OK);
     assert(movement_store_set_clock(100) == ESP_OK);
-    const uint32_t incoming[] = {50, 50, 15};
+    const movement_record_t incoming[] = {{50, MOVEMENT_CONTRACTION | MOVEMENT_RECORD_STRONG}, {50, 0}, {15, 0}};
 
     writes_before_failure = 1;
     assert(movement_store_import(&log, incoming, 3) == ESP_FAIL);
@@ -259,9 +259,11 @@ static void test_atomic_import(void)
 
     assert(movement_store_import(&log, incoming, 3) == ESP_OK);
     assert(reboot() == ESP_OK && log.count == 4 && log.last_sequence == 4);
-    const uint32_t expected[] = {20, 50, 50, 15};
-    for (unsigned i = 0; i < 4; ++i) {
-        assert(log.slots[movement_slot(i + 1)] == expected[i] + 1);
+    movement_record_t original = movement_log_record(&log, 3);
+    assert(original.stamp == 20 && !original.flags);
+    for (unsigned i = 0; i < 3; ++i) {
+        movement_record_t record = movement_log_record(&log, 2 - i);
+        assert(record.stamp == incoming[i].stamp && record.flags == incoming[i].flags);
     }
     uint32_t stamp;
     assert(movement_store_get_clock(&stamp) == ESP_OK && stamp == 100);
@@ -276,9 +278,9 @@ static void test_atomic_import(void)
 static void test_wraparound_preserves_existing_slots(void)
 {
     for (uint32_t i = 0; i < MOVEMENT_CAPACITY + 3; ++i) {
-        assert(movement_store_append(&log, i) == ESP_OK);
+        assert(movement_store_append(&log, (movement_record_t){.stamp = i, .flags = i % 4}) == ESP_OK);
     }
-    const uint32_t incoming[] = {500, 600, 700};
+    const movement_record_t incoming[] = {{500, 0}, {600, MOVEMENT_CONTRACTION}, {700, 0}};
     assert(movement_store_import(&log, incoming, 1) == ESP_ERR_INVALID_SIZE);
     assert(!marker_present);
     assert(movement_store_undo(&log) == ESP_OK);
@@ -294,7 +296,8 @@ static void test_wraparound_preserves_existing_slots(void)
     assert(flash_records[movement_slot(oldest)] == oldest_value);
     assert(movement_store_import(&log, incoming, 2) == ESP_OK);
     assert(reboot() == ESP_OK && log.count == MOVEMENT_CAPACITY);
-    assert(log.slots[movement_slot(log.last_sequence)] == incoming[1] + 1);
+    movement_record_t last = movement_log_record(&log, 0);
+    assert(last.stamp == incoming[1].stamp && last.flags == incoming[1].flags);
 }
 
 static void test_settings_persistence(void)
@@ -395,8 +398,8 @@ static void test_clear_records(void)
         assert(!flash_records[slot]);
     }
 
-    assert(movement_store_append(&log, 73) == ESP_OK && log.last_sequence == 1);
-    assert(movement_store_append(&log, 74) == ESP_OK);
+    assert(movement_store_append(&log, (movement_record_t){.stamp = 73}) == ESP_OK && log.last_sequence == 1);
+    assert(movement_store_append(&log, (movement_record_t){.stamp = 74}) == ESP_OK);
     fail_erase_clear_marker = true;
     assert(movement_store_clear(&log) == ESP_FAIL && clear_marker_present && !log.count);
     assert(!flash_records[movement_slot(1)] && !flash_records[movement_slot(2)]);
@@ -407,7 +410,7 @@ static void test_clear_records(void)
     assert(movement_store_clear(&log) == ESP_OK && !clear_marker_present);
     fail_write_clear_marker = false;
 
-    assert(movement_store_append(&log, 87) == ESP_OK && log.count == 1);
+    assert(movement_store_append(&log, (movement_record_t){.stamp = 87}) == ESP_OK && log.count == 1);
     const uint32_t invalid_marker[] = {UINT32_MAX, 2};
     memcpy(flash_clear_marker, invalid_marker, sizeof(invalid_marker));
     clear_marker_present = true;
@@ -424,9 +427,28 @@ static void test_clear_records(void)
     assert(settings.record_guard_disabled);
     assert(settings.hourly_reference == saved.hourly_reference && settings.daily_reference == saved.daily_reference);
     assert(movement_store_get_clock(&clock) == ESP_OK && clock == 100);
-    const uint32_t imported[] = {17, 29};
+    const movement_record_t imported[] = {{17, MOVEMENT_RECORD_STRONG}, {29, 0}};
     assert(movement_store_import(&log, imported, 2) == ESP_OK);
     assert(reboot() == ESP_OK && log.count == 2 && log.last_sequence == 2);
+}
+
+static void test_typed_records_at_sequence_limit(void)
+{
+    memset(flash_records, 0, sizeof(flash_records));
+    const uint32_t legacy_sequence = UINT32_MAX - 2;
+    flash_records[movement_slot(legacy_sequence)] = (uint64_t)legacy_sequence << 32 | 20;
+    assert(reboot() == ESP_OK && log.count == 1 && log.last_sequence == legacy_sequence);
+    assert(!movement_log_record(&log, 0).flags);
+
+    const movement_record_t mixed[] = {{0, MOVEMENT_CONTRACTION}, {20, MOVEMENT_RECORD_STRONG}};
+    assert(movement_store_import(&log, mixed, 2) == ESP_OK);
+    assert(reboot() == ESP_OK && log.count == 3 && log.last_sequence == UINT32_MAX);
+    for (unsigned i = 0; i < 2; ++i) {
+        const movement_record_t restored = movement_log_record(&log, 1 - i);
+        assert(restored.stamp == mixed[i].stamp && restored.flags == mixed[i].flags);
+    }
+    assert(movement_store_undo(&log) == ESP_OK);
+    assert(reboot() == ESP_OK && log.count == 2 && movement_log_record(&log, 0).stamp == 0);
 }
 
 int main(void)
@@ -435,5 +457,6 @@ int main(void)
     test_settings_persistence();
     test_wraparound_preserves_existing_slots();
     test_clear_records();
+    test_typed_records_at_sequence_limit();
     puts("Movement storage settings, import, clear, interruption recovery and wraparound: PASS");
 }

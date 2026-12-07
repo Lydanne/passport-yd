@@ -3,7 +3,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-static const uint8_t magic[] = {'P', 'A', 'S', 'S', 'T', 'D', 1, 0};
+static const uint8_t magic[] = {'P', 'A', 'S', 'S', 'T', 'D'};
+enum { VERSION_LEGACY = 1, VERSION_TYPED = 2, LEGACY_BYTES = 4, RECORD_BYTES = 5 };
 
 static uint32_t read_u32(const uint8_t *in)
 {
@@ -30,15 +31,14 @@ static uint32_t crc32(const uint8_t *data, size_t size)
     return ~crc;
 }
 
-static uint32_t in_entry_order(const movement_log_t *log, unsigned index)
+static movement_record_t in_entry_order(const movement_log_t *log, unsigned index)
 {
-    uint32_t sequence = log->last_sequence - (log->count - 1 - index);
-    return log->slots[movement_slot(sequence)] - 1;
+    return movement_log_record(log, log->count - 1 - index);
 }
 
 size_t movement_backup_size(const movement_log_t *log)
 {
-    return MOVEMENT_BACKUP_HEADER_SIZE + 4 * log->count;
+    return MOVEMENT_BACKUP_HEADER_SIZE + RECORD_BYTES * log->count;
 }
 
 bool movement_backup_write(const movement_log_t *log, uint8_t *data, size_t size)
@@ -48,55 +48,75 @@ bool movement_backup_write(const movement_log_t *log, uint8_t *data, size_t size
     }
     uint8_t *payload = data + MOVEMENT_BACKUP_HEADER_SIZE;
     memcpy(data, magic, sizeof(magic));
+    data[6] = VERSION_TYPED;
+    data[7] = 0;
     write_u32(data + 8, log->count);
     for (unsigned i = 0; i < log->count; ++i) {
-        write_u32(payload + 4 * i, in_entry_order(log, i));
+        movement_record_t record = in_entry_order(log, i);
+        write_u32(payload + RECORD_BYTES * i, record.stamp);
+        payload[RECORD_BYTES * i + 4] = record.flags;
     }
     write_u32(data + 12, crc32(payload, size - MOVEMENT_BACKUP_HEADER_SIZE));
     return true;
 }
 
-bool movement_backup_read(const uint8_t *data, size_t size, uint32_t *stamps,
+bool movement_backup_read(const uint8_t *data, size_t size, movement_record_t *records,
                           unsigned capacity, unsigned *count)
 {
     if (size < MOVEMENT_BACKUP_HEADER_SIZE || memcmp(data, magic, sizeof(magic))) {
         return false;
     }
+    unsigned width;
+    switch (data[6]) {
+    case VERSION_LEGACY: width = LEGACY_BYTES; break;
+    case VERSION_TYPED: width = RECORD_BYTES; break;
+    default: return false;
+    }
     uint32_t entries = read_u32(data + 8);
     if (entries > MOVEMENT_CAPACITY || entries > capacity ||
-        size != MOVEMENT_BACKUP_HEADER_SIZE + 4 * entries) {
+        size != MOVEMENT_BACKUP_HEADER_SIZE + width * entries) {
         return false;
     }
     const uint8_t *payload = data + MOVEMENT_BACKUP_HEADER_SIZE;
     if (crc32(payload, size - MOVEMENT_BACKUP_HEADER_SIZE) != read_u32(data + 12)) {
         return false;
     }
-    // The destination may start at the input buffer. Decoded entries are
-    // written behind the portion of the payload still being read.
+    if (width == LEGACY_BYTES && (const void *)records == data) {
+        // In an in-place legacy decode, leave room for the new flags bytes so
+        // expanding records cannot overwrite entries still to be read.
+        uint8_t *packed = (uint8_t *)records + (RECORD_BYTES - LEGACY_BYTES) * entries;
+        memmove(packed, payload, width * entries);
+        payload = packed;
+    }
     for (unsigned i = 0; i < entries; ++i) {
-        uint32_t stamp = read_u32(payload + 4 * i);
-        if (!movement_stamp_valid(stamp)) {
+        movement_record_t record = {
+            .stamp = read_u32(payload + width * i),
+            .flags = width == RECORD_BYTES ? payload[width * i + 4] : 0,
+        };
+        if (!movement_record_valid(record)) {
             return false;
         }
-        stamps[i] = stamp;
+        records[i] = record;
     }
     *count = entries;
     return true;
 }
 
-static int compare_stamps(const void *a, const void *b)
+static int compare_records(const void *a, const void *b)
 {
-    uint32_t left = *(const uint32_t *)a;
-    uint32_t right = *(const uint32_t *)b;
-    return (left > right) - (left < right);
+    const movement_record_t *left = a, *right = b;
+    if (left->stamp != right->stamp) {
+        return left->stamp > right->stamp ? 1 : -1;
+    }
+    return (int)left->flags - right->flags;
 }
 
-static unsigned stamp_lower_bound(const uint32_t *sorted, unsigned count, uint32_t stamp)
+static unsigned record_lower_bound(const movement_record_t *sorted, unsigned count, movement_record_t record)
 {
     unsigned first = 0;
     while (first < count) {
         unsigned mid = first + (count - first) / 2;
-        if (sorted[mid] < stamp) {
+        if (compare_records(&sorted[mid], &record) < 0) {
             first = mid + 1;
         } else {
             count = mid;
@@ -105,7 +125,7 @@ static unsigned stamp_lower_bound(const uint32_t *sorted, unsigned count, uint32
     return first;
 }
 
-movement_backup_merge_t movement_backup_missing(const movement_log_t *log, uint32_t *stamps,
+movement_backup_merge_t movement_backup_missing(const movement_log_t *log, movement_record_t *records,
                                                  unsigned count, unsigned *missing)
 {
     *missing = 0;
@@ -114,7 +134,7 @@ movement_backup_merge_t movement_backup_missing(const movement_log_t *log, uint3
         return count <= MOVEMENT_CAPACITY ? MOVEMENT_BACKUP_MERGE_OK : MOVEMENT_BACKUP_MERGE_FULL;
     }
 
-    uint32_t *sorted = malloc(log->count * sizeof(*sorted));
+    movement_record_t *sorted = malloc(log->count * sizeof(*sorted));
     uint16_t *matched = calloc(log->count, sizeof(*matched));
     if (!sorted || !matched) {
         free(sorted);
@@ -124,20 +144,20 @@ movement_backup_merge_t movement_backup_missing(const movement_log_t *log, uint3
     for (unsigned i = 0; i < log->count; ++i) {
         sorted[i] = in_entry_order(log, i);
     }
-    qsort(sorted, log->count, sizeof(*sorted), compare_stamps);
+    qsort(sorted, log->count, sizeof(*sorted), compare_records);
 
     unsigned added = 0;
     for (unsigned i = 0; i < count; ++i) {
-        uint32_t stamp = stamps[i];
-        unsigned first = stamp_lower_bound(sorted, log->count, stamp);
+        movement_record_t record = records[i];
+        unsigned first = record_lower_bound(sorted, log->count, record);
         if (first < log->count) {
             unsigned next = first + matched[first];
-            if (next < log->count && sorted[next] == stamp) {
+            if (next < log->count && compare_records(&sorted[next], &record) == 0) {
                 ++matched[first];
                 continue;
             }
         }
-        stamps[added++] = stamp;
+        records[added++] = record;
     }
     free(matched);
     free(sorted);

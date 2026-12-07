@@ -11,16 +11,17 @@ static int adjust_value(int current, int minimum, int maximum, int delta)
     return value > maximum ? maximum : value;
 }
 
-void movement_settings_arrow(movement_settings_editor_t *editor, movement_settings_t *settings, bool up, bool held)
+bool movement_settings_arrow(movement_settings_editor_t *editor, movement_settings_t *settings, bool up, bool held)
 {
     if (!editor->editing) {
         unsigned step = up ? SETTING_COUNT - 1 : 1;
         editor->field = (editor->field + step) % SETTING_COUNT;
-        return;
+        return false;
     }
 
     int direction = up ? 1 : -1;
     int reference_step = held ? 10 : 1;
+    movement_settings_t before = *settings;
     switch (editor->field) {
     case MOVEMENT_SETTING_THEME:
         settings->theme = settings->theme == MOVEMENT_THEME_DARK ? MOVEMENT_THEME_PINK : MOVEMENT_THEME_DARK;
@@ -42,31 +43,27 @@ void movement_settings_arrow(movement_settings_editor_t *editor, movement_settin
         settings->daily_reference = adjust_value(settings->daily_reference, 0, MOVEMENT_REFERENCE_MAX,
                                                  direction * reference_step);
         break;
-    case MOVEMENT_SETTING_SAVE:
+    case MOVEMENT_SETTING_CLOCK:
     case MOVEMENT_SETTING_CLEAR:
         break;
     }
+    return settings->theme != before.theme || settings->volume != before.volume ||
+           settings->brightness != before.brightness || settings->record_guard_disabled != before.record_guard_disabled ||
+           settings->hourly_reference != before.hourly_reference || settings->daily_reference != before.daily_reference;
 }
 
-movement_setting_action_t movement_settings_confirm(movement_settings_editor_t *editor, movement_settings_t *settings)
+movement_setting_action_t movement_settings_confirm(movement_settings_editor_t *editor)
 {
     if (editor->editing) {
         editor->editing = false;
         return MOVEMENT_SETTINGS_STAY;
     }
-    if (editor->field == MOVEMENT_SETTING_SAVE) {
-        return MOVEMENT_SETTINGS_SAVE;
+    if (editor->field == MOVEMENT_SETTING_CLOCK) {
+        return MOVEMENT_SETTINGS_OPEN_CLOCK;
     }
     if (editor->field == MOVEMENT_SETTING_CLEAR) {
         return MOVEMENT_SETTINGS_OPEN_CLEAR;
     }
-    editor->before_field = *settings;
     editor->editing = true;
     return MOVEMENT_SETTINGS_STAY;
-}
-
-void movement_settings_cancel_field(movement_settings_editor_t *editor, movement_settings_t *settings)
-{
-    *settings = editor->before_field;
-    editor->editing = false;
 }

@@ -13,9 +13,8 @@ enum {
     MOVEMENT_HOURS_PER_DAY = MOVEMENT_DAY / MOVEMENT_HOUR,
     MOVEMENT_WEEK_DAYS = 7,
     MOVEMENT_CAPACITY = 4096,
-    MOVEMENT_HISTORY_ROWS = 6,
-    MOVEMENT_REFERENCE_LOOKBACK_DAYS = 14,
-    MOVEMENT_REFERENCE_MIN_DAYS = 3,
+    MOVEMENT_HISTORY_ROWS = 5,
+    MOVEMENT_RECENT_BINS = 6,
 };
 
 typedef struct {
@@ -33,9 +32,28 @@ bool movement_stamp_valid(uint32_t stamp);
 movement_date_t movement_date_decode(uint32_t stamp);
 void movement_date_adjust(movement_date_t *date, movement_date_field_t field, int step);
 
+typedef enum {
+    MOVEMENT_FETAL, MOVEMENT_CONTRACTION, MOVEMENT_KIND_COUNT,
+} movement_kind_t;
+
+enum { MOVEMENT_KIND_BIT = 1, MOVEMENT_RECORD_STRONG = 2, MOVEMENT_RECORD_FLAGS = 3 };
+
+// Keep 4,096 records and the in-place backup decoder economical on a board without PSRAM.
+typedef struct __attribute__((packed)) {
+    uint32_t stamp;
+    uint8_t flags;
+} movement_record_t;
+
+static inline movement_kind_t movement_record_kind(movement_record_t record)
+{
+    return (movement_kind_t)(record.flags & MOVEMENT_KIND_BIT);
+}
+
+bool movement_record_valid(movement_record_t record);
+
 typedef struct {
-    // Zero is an empty slot. Valid stamps are represented as stamp + 1.
-    uint32_t slots[MOVEMENT_CAPACITY];
+    // A zero slot is empty; occupied slots store the timestamp plus one.
+    movement_record_t slots[MOVEMENT_CAPACITY];
     uint32_t last_sequence;
     unsigned count;
 } movement_log_t;
@@ -47,44 +65,49 @@ typedef struct {
 
 unsigned movement_slot(uint32_t sequence);
 bool movement_restore_add(movement_log_t *log, movement_restore_t *restore,
-                          uint32_t sequence, uint32_t stamp);
+                          uint32_t sequence, movement_record_t record);
 bool movement_restore_finish(movement_log_t *log, const movement_restore_t *restore);
-bool movement_log_append(movement_log_t *log, uint32_t stamp);
+bool movement_log_append(movement_log_t *log, movement_record_t record);
 bool movement_log_undo(movement_log_t *log);
-bool movement_log_latest(const movement_log_t *log, uint32_t *stamp);
+// The caller supplies an offset smaller than log->count, newest entry first.
+movement_record_t movement_log_record(const movement_log_t *log, unsigned offset);
 // Seconds left in the guard window after a recording in this boot.
 unsigned movement_record_wait_elapsed(int64_t elapsed_us);
 // Seconds left before another entry is allowed based on the stored local times.
-unsigned movement_log_record_wait(const movement_log_t *log, uint32_t now);
+unsigned movement_log_record_wait(const movement_log_t *log, uint32_t now, movement_kind_t kind);
 
 typedef struct {
-    unsigned today, yesterday, recent_hour;
+    unsigned today[MOVEMENT_KIND_COUNT], recent_hour[MOVEMENT_KIND_COUNT];
+    movement_record_t latest[MOVEMENT_KIND_COUNT];
+    bool has_latest[MOVEMENT_KIND_COUNT];
 } movement_home_stats_t;
 
 typedef struct {
-    unsigned counts[MOVEMENT_WEEK_DAYS];
-    unsigned total, recorded_days;
-} movement_week_stats_t;
+    uint32_t start, end; // Inclusive start, exclusive end.
+} movement_range_t;
 
 typedef struct {
-    unsigned hours[MOVEMENT_HOURS_PER_DAY];
-    unsigned total;
-    uint32_t first, last;
-} movement_day_stats_t;
+    unsigned bins[MOVEMENT_KIND_COUNT][MOVEMENT_HOURS_PER_DAY];
+    unsigned total[MOVEMENT_KIND_COUNT];
+    unsigned fetal_peak;
+    uint32_t contraction_interval;
+    bool has_interval;
+} movement_stats_t;
+
+typedef enum {
+    MOVEMENT_FILTER_ALL, MOVEMENT_FILTER_FETAL, MOVEMENT_FILTER_CONTRACTION, MOVEMENT_FILTER_COUNT,
+} movement_filter_t;
 
 typedef struct {
-    unsigned hour, recorded_days, mean_tenths;
-} movement_hour_reference_t;
+    movement_record_t records[MOVEMENT_HISTORY_ROWS];
+    unsigned ordinal[MOVEMENT_HISTORY_ROWS]; // One-based within the record's day and type.
+    unsigned page, total, count;
+} movement_history_t;
 
+movement_range_t movement_day_range(int day);
+movement_range_t movement_recent_range(uint32_t now);
 movement_home_stats_t movement_home_stats(const movement_log_t *log, uint32_t now);
-movement_week_stats_t movement_week_stats(const movement_log_t *log, int end_day);
-movement_day_stats_t movement_day_stats(const movement_log_t *log, int day);
-// The next whole hour today, or MOVEMENT_HOURS_PER_DAY after 23:00.
-// Average only preceding dates with entries in that hour, once enough dates match.
-movement_hour_reference_t movement_next_hour_reference(const movement_log_t *log, uint32_t now);
-
-// Find the closest recorded day in the given direction, skipping empty days.
-bool movement_adjacent_day(const movement_log_t *log, int day, int direction, int *result);
+movement_stats_t movement_range_stats(const movement_log_t *log, movement_range_t range, unsigned bin_seconds);
 bool movement_date_bounds(const movement_log_t *log, int *oldest, int *newest);
-unsigned movement_history(const movement_log_t *log, int day, unsigned offset,
-                          uint32_t stamps[MOVEMENT_HISTORY_ROWS]);
+movement_history_t movement_history(const movement_log_t *log, movement_range_t range,
+                                    movement_filter_t filter, unsigned page);

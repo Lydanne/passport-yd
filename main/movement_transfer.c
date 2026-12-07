@@ -50,7 +50,7 @@ static atomic_int s_event;
 // These fields are immutable while serving, or published once with s_event.
 static const movement_log_t *s_log;
 static int64_t s_deadline, s_finished_at;
-static uint32_t *s_upload;
+static movement_record_t *s_upload;
 static unsigned s_upload_count;
 // The HTTP task publishes this once per session using s_clock_pending.
 static movement_clock_sample_t s_phone_clock;
@@ -179,7 +179,7 @@ static esp_err_t export_backup(httpd_req_t *request)
         return reply_error(request, "500 Internal Server Error", export_failed);
     }
     httpd_resp_set_type(request, "application/octet-stream");
-    httpd_resp_set_hdr(request, "Content-Disposition", "attachment; filename=passport-td.tdbak");
+    httpd_resp_set_hdr(request, "Content-Disposition", "attachment; filename=passport-yd.tdbak");
     esp_err_t error = httpd_resp_send(request, (const char *)data, size);
     free(data);
     if (error == ESP_OK) {
@@ -197,7 +197,13 @@ static esp_err_t import_backup(httpd_req_t *request)
     if (size < MOVEMENT_BACKUP_HEADER_SIZE || size > MOVEMENT_BACKUP_MAX_SIZE) {
         return reply_error(request, "400 Bad Request", invalid_size);
     }
-    uint8_t *data = malloc(size);
+    // Legacy uploads can grow during in-place decoding from four bytes per record.
+    size_t capacity = (size - MOVEMENT_BACKUP_HEADER_SIZE) / sizeof(uint32_t);
+    if (capacity > MOVEMENT_CAPACITY) {
+        capacity = MOVEMENT_CAPACITY;
+    }
+    size_t decoded_size = capacity * sizeof(movement_record_t);
+    uint8_t *data = malloc(size > decoded_size ? size : decoded_size);
     if (!data) {
         return reply_error(request, "503 Service Unavailable", out_of_memory);
     }
@@ -206,8 +212,8 @@ static esp_err_t import_backup(httpd_req_t *request)
         return reply_error(request, "408 Request Timeout", incomplete_file);
     }
     unsigned count;
-    uint32_t *stamps = (uint32_t *)data;
-    if (!movement_backup_read(data, size, stamps, MOVEMENT_CAPACITY, &count)) {
+    movement_record_t *records = (movement_record_t *)data;
+    if (!movement_backup_read(data, size, records, capacity, &count)) {
         free(data);
         return reply_error(request, "400 Bad Request", invalid_file);
     }
@@ -216,7 +222,7 @@ static esp_err_t import_backup(httpd_req_t *request)
         return reply_error(request, "409 Conflict", closed_transfer);
     }
 
-    s_upload = stamps;
+    s_upload = records;
     s_upload_count = count;
     finish_transfer(MOVEMENT_TRANSFER_UPLOADED);
     httpd_resp_set_type(request, "text/plain; charset=utf-8");
@@ -454,7 +460,7 @@ bool movement_transfer_take_clock(movement_clock_sample_t *sample)
     return true;
 }
 
-esp_err_t movement_transfer_stop(uint32_t **stamps, unsigned *count)
+esp_err_t movement_transfer_stop(movement_record_t **records, unsigned *count)
 {
     atomic_store(&s_accepting, false);
     if (s_dns_socket >= 0) {
@@ -491,8 +497,8 @@ esp_err_t movement_transfer_stop(uint32_t **stamps, unsigned *count)
         esp_netif_destroy_default_wifi(s_ap);
         s_ap = NULL;
     }
-    if (stamps) {
-        *stamps = s_upload;
+    if (records) {
+        *records = s_upload;
         *count = s_upload_count;
     } else {
         free(s_upload);

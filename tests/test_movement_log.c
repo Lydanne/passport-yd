@@ -11,6 +11,11 @@ static uint32_t date(unsigned year, unsigned month, unsigned day, unsigned h, un
     return stamp;
 }
 
+static movement_record_t fetal(uint32_t stamp)
+{
+    return (movement_record_t){.stamp = stamp};
+}
+
 static void test_calendar(void)
 {
     assert(date(2020, 1, 1, 0, 0, 0) == 0);
@@ -40,71 +45,77 @@ static void test_aggregates(void)
     movement_log_t log = {0};
     const uint32_t now = date(2026, 12, 7, 0, 30, 0);
     const int today = now / MOVEMENT_DAY;
-    assert(movement_log_append(&log, now - 3600));             // exactly outside the last hour
-    assert(movement_log_append(&log, now - 3599));             // yesterday, inside the last hour
-    assert(movement_log_append(&log, now - 60));
-    assert(movement_log_append(&log, now + 60));               // clock moved backward after logging
-    assert(movement_log_append(&log, now - 6 * MOVEMENT_DAY));
-    assert(movement_log_append(&log, now - 7 * MOVEMENT_DAY));
-    assert(movement_log_append(&log, now - 1));                // inserted later than a newer time
-    assert(movement_log_append(&log, now - 1));                // more than one press in a second
+    const movement_record_t records[] = {
+        {now - MOVEMENT_HOUR, 0}, // exactly outside the last hour
+        {now - MOVEMENT_HOUR + 1, MOVEMENT_CONTRACTION | MOVEMENT_RECORD_STRONG},
+        {now - 60, 0},
+        {now + 60, 0}, // the clock moved backwards after this was recorded
+        {now - 6 * MOVEMENT_DAY, MOVEMENT_CONTRACTION},
+        {now - 7 * MOVEMENT_DAY, 0},
+        {now - 1, MOVEMENT_CONTRACTION},
+        {now - 1, MOVEMENT_RECORD_STRONG},
+    };
+    for (unsigned i = 0; i < sizeof(records) / sizeof(*records); ++i) {
+        assert(movement_log_append(&log, records[i]));
+    }
 
     movement_home_stats_t home = movement_home_stats(&log, now);
-    assert(home.today == 4 && home.yesterday == 2 && home.recent_hour == 4);
-    movement_week_stats_t week = movement_week_stats(&log, today);
-    assert(week.total == 7 && week.recorded_days == 3);
-    assert(week.counts[0] == 1 && week.counts[5] == 2 && week.counts[6] == 4);
-    movement_day_stats_t day = movement_day_stats(&log, today);
-    assert(day.total == 4 && day.hours[0] == 4);
-    assert(day.first == now - 60 && day.last == now + 60);
+    assert(home.today[MOVEMENT_FETAL] == 3 && home.today[MOVEMENT_CONTRACTION] == 1);
+    assert(home.recent_hour[MOVEMENT_FETAL] == 2 && home.recent_hour[MOVEMENT_CONTRACTION] == 2);
+    assert(home.latest[MOVEMENT_FETAL].stamp == now + 60 && home.latest[MOVEMENT_CONTRACTION].stamp == now - 1);
 
-    int nearest, oldest, newest;
-    assert(movement_adjacent_day(&log, today - 1, -1, &nearest) && nearest == today - 6);
-    assert(movement_adjacent_day(&log, today - 3, 1, &nearest) && nearest == today - 1);
-    assert(!movement_adjacent_day(&log, today, 1, &nearest));
+    movement_range_t day_range = movement_day_range(today);
+    movement_range_t recent = movement_recent_range(now);
+    movement_stats_t day = movement_range_stats(&log, day_range, MOVEMENT_HOUR);
+    assert(day.bins[MOVEMENT_FETAL][0] == 3 && day.bins[MOVEMENT_CONTRACTION][0] == 1);
+    assert(day.fetal_peak == 3 && !day.has_interval);
+    movement_stats_t hour = movement_range_stats(&log, recent, MOVEMENT_HOUR / MOVEMENT_RECENT_BINS);
+    assert(hour.bins[MOVEMENT_CONTRACTION][0] == 1 && hour.bins[MOVEMENT_CONTRACTION][5] == 1);
+    assert(hour.fetal_peak == 2 && hour.has_interval && hour.contraction_interval == MOVEMENT_HOUR - 2);
+
+    movement_range_t seven_days = {day_range.start - 6 * MOVEMENT_DAY, day_range.end};
+    movement_stats_t week = movement_range_stats(&log, seven_days, MOVEMENT_DAY);
+    assert(week.total[MOVEMENT_FETAL] == 4 && week.total[MOVEMENT_CONTRACTION] == 3);
+    assert(week.bins[MOVEMENT_CONTRACTION][0] == 1 && week.bins[MOVEMENT_FETAL][6] == 3);
+
+    int oldest, newest;
     assert(movement_date_bounds(&log, &oldest, &newest));
     assert(oldest == today - 7 && newest == today);
-    uint32_t stamps[MOVEMENT_HISTORY_ROWS];
-    assert(movement_history(&log, today, 1, stamps) == 3);
-    assert(stamps[0] == now - 1 && stamps[1] == now + 60 && stamps[2] == now - 60);
+    movement_history_t history = movement_history(&log, day_range, MOVEMENT_FILTER_ALL, 0);
+    assert(history.count == 4 && history.records[0].stamp == now + 60);
+    assert(history.records[1].flags == MOVEMENT_RECORD_STRONG && history.records[2].flags == MOVEMENT_CONTRACTION);
+    assert(history.records[3].stamp == now - 60);
+    assert(history.ordinal[0] == 3 && history.ordinal[1] == 2 && history.ordinal[2] == 1 && history.ordinal[3] == 1);
 
+    history = movement_history(&log, recent, MOVEMENT_FILTER_CONTRACTION, 0);
+    assert(history.count == 2 && history.records[1].stamp == now - MOVEMENT_HOUR + 1);
+    assert(history.records[1].flags == (MOVEMENT_CONTRACTION | MOVEMENT_RECORD_STRONG));
+    assert(history.ordinal[0] == 1 && history.ordinal[1] == 1);
     assert(movement_log_undo(&log));
-    assert(movement_day_stats(&log, today).total == 3);
+    assert(movement_range_stats(&log, day_range, MOVEMENT_HOUR).total[MOVEMENT_FETAL] == 2);
 }
 
-static void test_next_hour_reference(void)
+static void test_filtered_pagination_at_equal_times(void)
 {
     movement_log_t log = {0};
-    uint32_t now = date(2026, 12, 7, 12, 42, 0);
-    uint32_t hour_start = date(2026, 12, 7, 13, 0, 0);
-    movement_hour_reference_t reference = movement_next_hour_reference(&log, now);
-    assert(reference.hour == 13 && reference.recorded_days == 0 && reference.mean_tenths == 0);
-
-    assert(movement_log_append(&log, hour_start - MOVEMENT_DAY));
-    assert(movement_log_append(&log, hour_start - MOVEMENT_DAY));
-    assert(movement_log_append(&log, hour_start - MOVEMENT_REFERENCE_LOOKBACK_DAYS * MOVEMENT_DAY));
-    reference = movement_next_hour_reference(&log, now);
-    assert(reference.recorded_days == 2 && reference.mean_tenths == 0);
-
-    for (unsigned i = 0; i < 5; ++i) {
-        assert(movement_log_append(&log, hour_start - 5 * MOVEMENT_DAY + i));
+    for (unsigned i = 0; i < 7; ++i) {
+        assert(movement_log_append(&log, (movement_record_t){10, i % 2}));
     }
-    assert(movement_log_append(&log, hour_start - (MOVEMENT_REFERENCE_LOOKBACK_DAYS + 1) * MOVEMENT_DAY));
-    assert(movement_log_append(&log, hour_start - 2 * MOVEMENT_DAY - 1));
-    assert(movement_log_append(&log, hour_start - 2 * MOVEMENT_DAY + MOVEMENT_HOUR));
-    assert(movement_log_append(&log, hour_start));
-    assert(movement_log_append(&log, hour_start + MOVEMENT_DAY));
-    reference = movement_next_hour_reference(&log, now);
-    assert(reference.recorded_days == 3 && reference.mean_tenths == 27);
+    assert(movement_log_append(&log, (movement_record_t){5, MOVEMENT_CONTRACTION}));
+    assert(movement_log_append(&log, fetal(15)));
+    movement_history_t history = movement_history(&log, movement_day_range(0), MOVEMENT_FILTER_ALL, 1);
+    assert(history.page == 1 && history.total == 9 && history.count == 4);
+    assert(history.records[0].stamp == 10 && history.records[1].stamp == 10 && history.records[2].stamp == 10);
+    assert(history.records[0].flags == 0 && history.records[1].flags == 1 && history.records[2].flags == 0);
+    assert(history.records[3].stamp == 5);
+    assert(history.ordinal[0] == 2 && history.ordinal[1] == 2 && history.ordinal[2] == 1 && history.ordinal[3] == 1);
+    history = movement_history(&log, movement_day_range(0), MOVEMENT_FILTER_CONTRACTION, 1);
+    assert(history.page == 0 && history.total == 4 && history.count == 4);
+    assert(history.ordinal[0] == 4 && history.ordinal[1] == 3 && history.ordinal[2] == 2 && history.ordinal[3] == 1);
 
-    reference = movement_next_hour_reference(&log, date(2026, 12, 7, 22, 59, 59));
-    assert(reference.hour == 23);
-    reference = movement_next_hour_reference(&log, date(2026, 12, 7, 23, 0, 0));
-    assert(reference.hour == MOVEMENT_HOURS_PER_DAY && reference.recorded_days == 0);
-    reference = movement_next_hour_reference(&log, date(2026, 12, 8, 0, 0, 0));
-    assert(reference.hour == 1);
-    reference = movement_next_hour_reference(&log, 0);
-    assert(reference.hour == 1 && reference.recorded_days == 0);
+    const movement_range_t narrow = {.start = 10, .end = 11};
+    history = movement_history(&log, narrow, MOVEMENT_FILTER_CONTRACTION, 0);
+    assert(history.count == 3 && history.ordinal[0] == 4 && history.ordinal[2] == 2);
 }
 
 static void test_record_guard_window(void)
@@ -119,23 +130,24 @@ static void test_record_guard_window(void)
 
     movement_log_t log = {0};
     const uint32_t midnight = date(2026, 12, 8, 0, 0, 0);
-    assert(movement_log_record_wait(&log, midnight) == 0);
-    assert(movement_log_append(&log, midnight + 30));
-    assert(movement_log_append(&log, midnight - MOVEMENT_RECORD_GUARD_SECONDS));
-    assert(movement_log_record_wait(&log, midnight) == 0);
+    assert(movement_log_record_wait(&log, midnight, MOVEMENT_FETAL) == 0);
+    assert(movement_log_append(&log, fetal(midnight + 30)));
+    assert(movement_log_append(&log, fetal(midnight - MOVEMENT_RECORD_GUARD_SECONDS)));
+    assert(movement_log_record_wait(&log, midnight, MOVEMENT_FETAL) == 0);
 
-    assert(movement_log_append(&log, midnight - MOVEMENT_RECORD_GUARD_SECONDS + 1));
-    assert(movement_log_append(&log, midnight - MOVEMENT_DAY));
-    assert(movement_log_record_wait(&log, midnight) == 1);
-    assert(movement_log_record_wait(&log, midnight + 1) == 0);
+    assert(movement_log_append(&log, fetal(midnight - MOVEMENT_RECORD_GUARD_SECONDS + 1)));
+    assert(movement_log_append(&log, fetal(midnight - MOVEMENT_DAY)));
+    assert(movement_log_record_wait(&log, midnight, MOVEMENT_FETAL) == 1);
+    assert(movement_log_record_wait(&log, midnight + 1, MOVEMENT_FETAL) == 0);
     assert(movement_log_undo(&log) && movement_log_undo(&log));
-    assert(movement_log_record_wait(&log, midnight) == 0);
+    assert(movement_log_record_wait(&log, midnight, MOVEMENT_FETAL) == 0);
 
-    assert(movement_log_append(&log, midnight));
-    assert(movement_log_record_wait(&log, midnight) == MOVEMENT_RECORD_GUARD_SECONDS);
-    assert(movement_log_record_wait(&log, midnight + 5) == MOVEMENT_RECORD_GUARD_SECONDS - 5);
-    assert(movement_log_record_wait(&log, midnight + MOVEMENT_RECORD_GUARD_SECONDS) == 30);
-    assert(movement_log_record_wait(&log, midnight + MOVEMENT_RECORD_GUARD_SECONDS + 30) == 0);
+    assert(movement_log_append(&log, fetal(midnight)));
+    assert(movement_log_record_wait(&log, midnight, MOVEMENT_FETAL) == MOVEMENT_RECORD_GUARD_SECONDS);
+    assert(movement_log_record_wait(&log, midnight + 5, MOVEMENT_FETAL) == MOVEMENT_RECORD_GUARD_SECONDS - 5);
+    assert(movement_log_record_wait(&log, midnight + 5, MOVEMENT_CONTRACTION) == 0);
+    assert(movement_log_record_wait(&log, midnight + MOVEMENT_RECORD_GUARD_SECONDS, MOVEMENT_FETAL) == 30);
+    assert(movement_log_record_wait(&log, midnight + MOVEMENT_RECORD_GUARD_SECONDS + 30, MOVEMENT_FETAL) == 0);
 }
 
 static void test_capacity_and_restart(void)
@@ -144,33 +156,34 @@ static void test_capacity_and_restart(void)
     static movement_log_t restored;
     movement_restore_t restore = {0};
     for (uint32_t stamp = 0; stamp < MOVEMENT_CAPACITY + 13; ++stamp) {
-        assert(movement_log_append(&log, stamp));
+        assert(movement_log_append(&log, fetal(stamp)));
     }
     assert(log.count == MOVEMENT_CAPACITY);
-    assert(movement_day_stats(&log, 0).first == 13);
+    assert(movement_log_record(&log, MOVEMENT_CAPACITY - 1).stamp == 13);
 
     // NVS enumeration has no ordering guarantee. Restore the wrapped ring in reverse.
     for (unsigned index = 0; index < log.count; ++index) {
         uint32_t seq = log.last_sequence - index;
-        assert(movement_restore_add(&restored, &restore, seq, log.slots[movement_slot(seq)] - 1));
+        assert(movement_restore_add(&restored, &restore, seq, movement_log_record(&log, index)));
     }
     assert(movement_restore_finish(&restored, &restore));
     assert(restored.count == log.count && restored.last_sequence == log.last_sequence);
     assert(memcmp(restored.slots, log.slots, sizeof(log.slots)) == 0);
 
-    uint32_t stamps[MOVEMENT_HISTORY_ROWS];
-    assert(movement_history(&restored, 0, MOVEMENT_CAPACITY - 2, stamps) == 2);
-    assert(stamps[0] == 14 && stamps[1] == 13);
+    movement_history_t page = movement_history(&restored, movement_day_range(0), MOVEMENT_FILTER_ALL,
+                                               MOVEMENT_CAPACITY / MOVEMENT_HISTORY_ROWS);
+    const unsigned last_count = MOVEMENT_CAPACITY % MOVEMENT_HISTORY_ROWS;
+    assert(page.count == last_count && page.records[last_count - 1].stamp == 13);
     assert(movement_log_undo(&restored));
     assert(restored.count == MOVEMENT_CAPACITY - 1);
-    assert(movement_log_append(&restored, 42));
-    assert(movement_log_latest(&restored, &stamps[0]) && stamps[0] == 42);
+    assert(movement_log_append(&restored, fetal(42)));
+    assert(movement_log_record(&restored, 0).stamp == 42);
     for (unsigned remaining = MOVEMENT_CAPACITY; remaining; --remaining) {
         assert(movement_log_undo(&restored));
     }
     assert(!movement_log_undo(&restored));
-    assert(movement_log_append(&restored, 0));
-    assert(movement_log_latest(&restored, &stamps[0]) && stamps[0] == 0);
+    assert(movement_log_append(&restored, fetal(0)));
+    assert(movement_log_record(&restored, 0).stamp == 0);
     assert(restored.last_sequence == 1);
 }
 
@@ -178,11 +191,11 @@ static void test_bad_restore(void)
 {
     movement_log_t log = {0};
     movement_restore_t restore = {0};
-    assert(!movement_restore_add(&log, &restore, 0, 0));
-    assert(!movement_restore_add(&log, &restore, 1, UINT32_MAX));
-    assert(movement_restore_add(&log, &restore, 1, 0));
-    assert(!movement_restore_add(&log, &restore, MOVEMENT_CAPACITY + 1, 1));
-    assert(movement_restore_add(&log, &restore, 3, 1));
+    assert(!movement_restore_add(&log, &restore, 0, fetal(0)));
+    assert(!movement_restore_add(&log, &restore, 1, fetal(UINT32_MAX)));
+    assert(movement_restore_add(&log, &restore, 1, fetal(0)));
+    assert(!movement_restore_add(&log, &restore, MOVEMENT_CAPACITY + 1, fetal(1)));
+    assert(movement_restore_add(&log, &restore, 3, fetal(1)));
     assert(!movement_restore_finish(&log, &restore));
 }
 
@@ -190,7 +203,7 @@ int main(void)
 {
     test_calendar();
     test_aggregates();
-    test_next_hour_reference();
+    test_filtered_pagination_at_equal_times();
     test_record_guard_window();
     test_capacity_and_restart();
     test_bad_restore();

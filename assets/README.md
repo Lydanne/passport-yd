@@ -17,7 +17,7 @@ Store reusable font files and generated font sources in `fonts/`.
 - Check Flash and internal-RAM impact before adding a font; the ESP32-C3 has no PSRAM.
 - Do not commit fonts whose license does not permit redistribution.
 
-The movement assistant uses 16 px and 24 px bitmap subsets of
+Yunji uses 16 px and 24 px bitmap subsets of
 [Noto Sans CJK SC Regular, Sans2.004](https://github.com/notofonts/noto-cjk/tree/Sans2.004).
 The original font is offered under the SIL Open Font License 1.1
 ([license and copyright](fonts/OFL-NotoSansCJK.txt)). The generated C sources

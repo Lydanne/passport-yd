@@ -6,13 +6,13 @@
 #include "movement_transfer.h"
 
 typedef enum {
-    MOVEMENT_HOME, MOVEMENT_TODAY, MOVEMENT_WEEK, MOVEMENT_HOURS_VIEW,
+    MOVEMENT_HOME, MOVEMENT_TODAY, MOVEMENT_WEEK,
     MOVEMENT_TIMES, MOVEMENT_MENU, MOVEMENT_SETTINGS, MOVEMENT_CLEAR_RECORDS,
     MOVEMENT_CLOCK, MOVEMENT_UNDO, MOVEMENT_BACKUP,
 } movement_page_t;
 
 typedef enum {
-    MOVEMENT_MENU_UNDO, MOVEMENT_MENU_CLOCK, MOVEMENT_MENU_BACKUP, MOVEMENT_MENU_SETTINGS,
+    MOVEMENT_MENU_UNDO, MOVEMENT_MENU_TODAY, MOVEMENT_MENU_WEEK, MOVEMENT_MENU_BACKUP, MOVEMENT_MENU_SETTINGS,
 } movement_menu_item_t;
 
 enum { MOVEMENT_MENU_ITEM_COUNT = MOVEMENT_MENU_SETTINGS + 1 };
@@ -38,13 +38,14 @@ typedef enum {
 typedef struct {
     movement_page_t page;
     movement_notice_t notice;
-    bool store_ready, buttons_ready, clock_ready, has_latest;
+    bool store_ready, buttons_ready, clock_ready, has_latest, recent_chart;
     int battery;
-    uint32_t now, latest;
-    unsigned record_wait_seconds;
-    int selected_day, week_end;
-    unsigned history_offset, history_count;
-    uint32_t history[MOVEMENT_HISTORY_ROWS];
+    uint32_t now;
+    movement_record_t latest;
+    unsigned record_wait_seconds[MOVEMENT_KIND_COUNT];
+    int selected_day, week_start, week_end;
+    movement_filter_t filter;
+    movement_history_t history;
     movement_menu_item_t menu_item;
     movement_settings_t settings;
     movement_settings_editor_t setting_editor;
@@ -52,9 +53,8 @@ typedef struct {
     unsigned clear_count;
     movement_clock_editor_t clock_editor;
     movement_home_stats_t home;
-    movement_week_stats_t week;
-    movement_day_stats_t day;
-    movement_hour_reference_t hour_reference;
+    movement_range_t chart_range;
+    movement_stats_t stats;
     movement_backup_view_t backup;
     bool phone_clock;
     char backup_ssid[MOVEMENT_TRANSFER_SSID_SIZE];

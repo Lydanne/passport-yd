@@ -16,6 +16,9 @@
 #define SETTINGS_KEY "settings_v3"
 
 enum { SETTINGS_VERSION_LEGACY = 1, SETTINGS_VERSION_WITH_GUARD = 2, SETTINGS_GUARD_DISABLED = 0x80 };
+enum { SLOT_MASK = MOVEMENT_CAPACITY - 1, RECORD_TAG = 0x800 };
+
+_Static_assert(MOVEMENT_CAPACITY == 4096, "NVS slot keys and tags use twelve bits");
 
 typedef struct {
     uint16_t hourly_reference;
@@ -45,6 +48,30 @@ static void record_key(char key[5], uint32_t sequence)
     snprintf(key, 5, "f%03x", movement_slot(sequence));
 }
 
+static bool decode_record(const char *key, uint64_t value, uint32_t *sequence, movement_record_t *record)
+{
+    unsigned slot;
+    if (sscanf(key, "f%3x", &slot) != 1 || slot >= MOVEMENT_CAPACITY) {
+        return false;
+    }
+    // The key already encodes the low twelve sequence bits. Use that redundancy
+    // to tag new records in the same atomic NVS entry. Legacy entries have no tag.
+    uint32_t encoded = value >> 32;
+    *sequence = (encoded & ~((uint32_t)SLOT_MASK)) | ((slot + 1) & SLOT_MASK);
+    uint32_t tag = encoded ^ *sequence;
+    uint8_t flags = tag & MOVEMENT_RECORD_FLAGS;
+    if (!*sequence || (tag && (!flags || tag != (RECORD_TAG | flags)))) {
+        return false;
+    }
+    char canonical[5];
+    record_key(canonical, *sequence);
+    if (strcmp(key, canonical)) {
+        return false;
+    }
+    *record = (movement_record_t){.stamp = (uint32_t)value, .flags = flags};
+    return true;
+}
+
 static esp_err_t restore_record(movement_log_t *log, movement_restore_t *restore,
                                 const nvs_entry_info_t *entry, const pending_import_t *pending)
 {
@@ -53,20 +80,15 @@ static esp_err_t restore_record(movement_log_t *log, movement_restore_t *restore
     if (error != ESP_OK) {
         return error;
     }
-    uint32_t sequence = value >> 32;
-    uint32_t stamp = (uint32_t)value;
-    if (!sequence) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    char key[5];
-    record_key(key, sequence);
-    if (strcmp(key, entry->key) != 0) {
+    uint32_t sequence;
+    movement_record_t record;
+    if (!decode_record(entry->key, value, &sequence, &record)) {
         return ESP_ERR_INVALID_STATE;
     }
     if (pending->count && sequence > pending->before) {
         return sequence - pending->before <= pending->count ? ESP_OK : ESP_ERR_INVALID_STATE;
     }
-    return movement_restore_add(log, restore, sequence, stamp) ? ESP_OK : ESP_ERR_INVALID_STATE;
+    return movement_restore_add(log, restore, sequence, record) ? ESP_OK : ESP_ERR_INVALID_STATE;
 }
 
 static esp_err_t read_pending_import(pending_import_t *pending)
@@ -98,7 +120,9 @@ static esp_err_t rollback_import(const pending_import_t *pending)
         record_key(key, sequence);
         esp_err_t error = nvs_get_u64(s_store, key, &value);
         if (error == ESP_OK) {
-            if ((value >> 32) != sequence) {
+            uint32_t actual;
+            movement_record_t record;
+            if (!decode_record(key, value, &actual, &record) || actual != sequence) {
                 return ESP_ERR_INVALID_STATE;
             }
             error = nvs_erase_key(s_store, key);
@@ -310,36 +334,36 @@ esp_err_t movement_store_set_settings(movement_settings_t settings)
     return error == ESP_OK ? nvs_commit(s_store) : error;
 }
 
-static esp_err_t write_record(uint32_t sequence, uint32_t stamp)
+static esp_err_t write_record(uint32_t sequence, movement_record_t record)
 {
     char key[5];
     record_key(key, sequence);
-    // Slot, sequence and timestamp change in a single NVS scalar write.
-    return nvs_set_u64(s_store, key, (uint64_t)sequence << 32 | stamp);
+    uint32_t encoded = sequence ^ (record.flags ? RECORD_TAG | record.flags : 0);
+    return nvs_set_u64(s_store, key, (uint64_t)encoded << 32 | record.stamp);
 }
 
-esp_err_t movement_store_append(movement_log_t *log, uint32_t stamp)
+esp_err_t movement_store_append(movement_log_t *log, movement_record_t record)
 {
-    if (log->last_sequence == UINT32_MAX || !movement_stamp_valid(stamp)) {
+    if (log->last_sequence == UINT32_MAX || !movement_record_valid(record)) {
         return ESP_ERR_INVALID_STATE;
     }
-    esp_err_t error = write_record(log->last_sequence + 1, stamp);
+    esp_err_t error = write_record(log->last_sequence + 1, record);
     if (error == ESP_OK) {
         error = nvs_commit(s_store);
     }
     if (error == ESP_OK) {
-        movement_log_append(log, stamp);
+        movement_log_append(log, record);
     }
     return error;
 }
 
-esp_err_t movement_store_import(movement_log_t *log, const uint32_t *stamps, unsigned count)
+esp_err_t movement_store_import(movement_log_t *log, const movement_record_t *records, unsigned count)
 {
     if (count > MOVEMENT_CAPACITY - log->count || count > UINT32_MAX - log->last_sequence) {
         return ESP_ERR_INVALID_SIZE;
     }
     for (unsigned i = 0; i < count; ++i) {
-        if (!movement_stamp_valid(stamps[i])) {
+        if (!movement_record_valid(records[i])) {
             return ESP_ERR_INVALID_ARG;
         }
     }
@@ -355,7 +379,7 @@ esp_err_t movement_store_import(movement_log_t *log, const uint32_t *stamps, uns
         error = nvs_commit(s_store);
     }
     for (unsigned i = 0; error == ESP_OK && i < count; ++i) {
-        error = write_record(pending.before + 1 + i, stamps[i]);
+        error = write_record(pending.before + 1 + i, records[i]);
         if ((i + 1) % 32 == 0) {
             vTaskDelay(1);
         }
@@ -368,7 +392,7 @@ esp_err_t movement_store_import(movement_log_t *log, const uint32_t *stamps, uns
     }
     if (error == ESP_OK) {
         for (unsigned i = 0; i < count; ++i) {
-            movement_log_append(log, stamps[i]);
+            movement_log_append(log, records[i]);
         }
     }
     return error;

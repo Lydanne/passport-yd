@@ -15,7 +15,7 @@
 - 添加字库前评估 Flash 与内部 RAM 影响；ESP32-C3 无 PSRAM。
 - 不提交许可不允许分发的字库。
 
-胎动助手使用 [Noto Sans CJK SC Regular Sans2.004](https://github.com/notofonts/noto-cjk/tree/Sans2.004)
+孕记使用 [Noto Sans CJK SC Regular Sans2.004](https://github.com/notofonts/noto-cjk/tree/Sans2.004)
 的 16 px 和 24 px 位图子集，原字体采用 SIL Open Font License 1.1
 （[许可证及版权](fonts/OFL-NotoSansCJK.txt)）。生成的 C 源码位于 `fonts/`，
 字形采用未压缩的 4 bpp 格式，从 Flash 读取。字符表涵盖可打印 ASCII 和应用界面文案中的中文字符。

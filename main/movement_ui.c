@@ -14,6 +14,8 @@ LV_FONT_DECLARE(movement_font_24);
 #define ACCENT (s_palette->accent)
 #define BAR_MUTED (s_palette->bar_muted)
 #define ROSE (s_palette->rose)
+#define CONTRACTION (s_palette->contraction)
+#define LILAC (s_palette->lilac)
 #define PAPER (s_palette->paper)
 #define SHEET (s_palette->sheet)
 #define GRID (s_palette->grid)
@@ -21,27 +23,32 @@ LV_FONT_DECLARE(movement_font_24);
 
 typedef struct {
     uint32_t ink, muted, accent, bar_muted, rose, paper, sheet, grid, reference_line;
+    uint32_t contraction, lilac;
 } movement_palette_t;
 
 static const movement_palette_t pink_palette = {
     .ink = 0x382334, .muted = 0x715664, .accent = 0xA23858, .bar_muted = 0xC9778C,
     .rose = 0xF8E1E4, .paper = 0xFFF6F1, .sheet = 0xFFFDFC, .grid = 0xEBD5D9,
     .reference_line = 0x2E7458,
+    .contraction = 0x6340A2, .lilac = 0xEFE6F7,
 };
 
 static const movement_palette_t dark_palette = {
     .ink = 0xFFF2F7, .muted = 0xC6ABB9, .accent = 0xFF9FBE, .bar_muted = 0xC46F93,
     .rose = 0x422735, .paper = 0x18121A, .sheet = 0x29202B, .grid = 0x513949,
     .reference_line = 0x8BD7AD,
+    .contraction = 0xC7AEFC, .lilac = 0x3A2B4E,
 };
 
 static const movement_palette_t *s_palette = &pink_palette;
 
 static lv_obj_t *s_background;
 static lv_obj_t *s_foreground;
-// A full day can show 24 bars, plus the header, chart guides and cards.
-static lv_obj_t *s_boxes[MOVEMENT_HOURS_PER_DAY + 14];
-static lv_obj_t *s_labels[24];
+// A full chart can show one bar and one marker per bin.
+static lv_obj_t *s_boxes[2 * MOVEMENT_HOURS_PER_DAY + 25];
+static lv_obj_t *s_labels[30];
+static lv_obj_t *s_contraction_line;
+static lv_point_precise_t s_contraction_points[MOVEMENT_HOURS_PER_DAY];
 static unsigned s_box_count, s_label_count;
 static movement_page_t s_last_page = (movement_page_t)-1;
 static const char back_hint[] = "长按返回";
@@ -158,7 +165,7 @@ static void action(const char *title, bool enabled, bool can_return)
 static void date_line(int day)
 {
     movement_date_t date = movement_date_decode((uint32_t)day * MOVEMENT_DAY);
-    LEFT(18, 59, 204, MUTED, "%04d-%02d-%02d", date.year, date.month, date.day);
+    LEFT(16, 54, 96, MUTED, "%d月%d日", date.month, date.day);
 }
 
 static const char *status(const movement_view_t *view)
@@ -224,310 +231,329 @@ static void draw_battery(int battery)
 
 static void heading(const char *title, int battery)
 {
-    box(18, 22, 20, 3, 1, ACCENT);
-    label(18, 30, 119, LV_TEXT_ALIGN_LEFT, &movement_font_24, INK, "%s", title);
+    box(16, 14, 23, 3, 1, ACCENT);
+    label(16, 22, 123, LV_TEXT_ALIGN_LEFT, &movement_font_24, INK, "%s", title);
     draw_battery(battery);
 }
 
-static void home_heading(const movement_view_t *view)
+static const char *const record_names[MOVEMENT_KIND_COUNT] = {"胎动", "宫缩"};
+
+static uint32_t kind_color(movement_kind_t kind)
 {
-    if (view->clock_ready) {
-        movement_date_t date = movement_date_decode(view->now);
-        label(16, 12, 124, LV_TEXT_ALIGN_LEFT, &movement_font_24, INK,
-              "%02d:%02d", date.hour, date.minute);
-        LEFT(16, 46, 120, MUTED, "%04d-%02d-%02d", date.year, date.month, date.day);
-    } else {
-        LEFT(16, 19, 124, ACCENT, "设备时间待确认");
+    return kind == MOVEMENT_CONTRACTION ? CONTRACTION : ACCENT;
+}
+
+static int text_width(const char *text, const lv_font_t *font)
+{
+    lv_point_t size;
+    lv_text_get_size(&size, text, font, 0, 0, INT32_MAX, LV_TEXT_FLAG_NONE);
+    return size.x;
+}
+
+static void metric_value(int x, int y, int width, const char *number, const char *unit,
+                         const lv_font_t *font, uint32_t color)
+{
+    int unit_width = text_width(unit, &movement_font_16);
+    int gap = unit_width ? 3 : 0;
+    int number_width = text_width(number, font);
+    if (number_width + gap + unit_width > width) {
+        font = &movement_font_16;
+        number_width = text_width(number, font);
     }
-
-    draw_battery(view->battery);
+    int left = x + (width - number_width - gap - unit_width) / 2;
+    label(left, y, number_width + 1, LV_TEXT_ALIGN_LEFT, font, color, "%s", number);
+    if (unit_width) {
+        int unit_y = y + font->line_height - font->base_line -
+                     movement_font_16.line_height + movement_font_16.base_line;
+        LEFT(left + number_width + gap, unit_y, unit_width + 1, MUTED, "%s", unit);
+    }
 }
 
-static void home_button_frame(int x, int y, int width)
+static void home_clock_setup(const movement_view_t *view)
 {
-    box(x, y, width, 38, 10, GRID);
-    box(x + 1, y + 1, width - 2, 36, 9, SHEET);
+    box(16, 77, 208, 115, 12, ROSE);
+    label(29, 101, 180, LV_TEXT_ALIGN_LEFT, &movement_font_24, ACCENT, "设备时间待确认");
+    LEFT(29, 141, 180, MUTED, "校时后可记录");
+    CENTER(16, 219, 208, INK, "按 OK 手动校时");
+    CENTER(16, 247, 208, INK, "长按上键 手机校时");
+    const char *message = status(view);
+    if (message) {
+        CENTER(16, 282, 208, ACCENT, "%s", message);
+    }
 }
 
-static void home_clock_setup(void)
+static void draw_home_tile(const movement_view_t *view, movement_kind_t kind, int x)
 {
-    box(16, 76, 208, 123, 14, ROSE);
-    label(30, 102, 180, LV_TEXT_ALIGN_LEFT, &movement_font_24, INK, "校准时间");
-    LEFT(30, 145, 180, MUTED, "校时后可记录");
-    home_button_frame(16, 221, 208);
-    LEFT(67, 230, 68, INK, "手动校时");
-    RIGHT(139, 230, 34, MUTED, "中键");
-    box(16, 270, 208, 35, 10, SHEET);
-    CENTER(16, 276, 208, INK, "长按上键 手机校时");
-}
+    uint32_t color = kind_color(kind);
+    box(x, 81, 101, 135, 9, kind == MOVEMENT_FETAL ? ROSE : LILAC);
+    CENTER(x, 89, 101, color, "%s", record_names[kind]);
 
-static void home_latest(const movement_view_t *view, bool counts_ready)
-{
-    const char *notice = status(view);
-    if (counts_ready && view->buttons_ready && view->has_latest &&
-        (!notice || view->notice == MOVEMENT_NOTICE_SAVED)) {
-        LEFT(28, 158, 66, notice ? ACCENT : MUTED, "%s", notice ? notice : "最近一笔");
-        movement_date_t latest = movement_date_decode(view->latest);
-        if (view->latest / MOVEMENT_DAY == view->now / MOVEMENT_DAY) {
-            RIGHT(98, 158, 114, INK, "%02d:%02d:%02d", latest.hour, latest.minute, latest.second);
+    char number[sizeof("4294967295")] = "--";
+    if (view->store_ready || view->has_latest) {
+        snprintf(number, sizeof(number), "%u", view->home.today[kind]);
+    }
+    const lv_font_t *digits = view->home.today[kind] < 100 ? &lv_font_montserrat_48 : &movement_font_24;
+    metric_value(x, digits == &lv_font_montserrat_48 ? 110 : 124, 101, number, "次", digits, INK);
+
+    unsigned wait = view->record_wait_seconds[kind];
+    if (wait) {
+        CENTER(x, 166, 101, color, "%u秒后可记", wait);
+    } else {
+        CENTER(x, 166, 101, INK, "%s", kind == MOVEMENT_FETAL ? "上键记录" : "下键记录");
+    }
+    if (view->home.has_latest[kind]) {
+        movement_record_t record = view->home.latest[kind];
+        movement_date_t last = movement_date_decode(record.stamp);
+        if (record.flags & MOVEMENT_RECORD_STRONG) {
+            CENTER(x, 191, 101, color, "%02d:%02d 较强", last.hour, last.minute);
         } else {
-            RIGHT(98, 158, 114, INK, "%02d-%02d %02d:%02d:%02d",
-                  latest.month, latest.day, latest.hour, latest.minute, latest.second);
+            CENTER(x, 191, 101, MUTED, "最近 %02d:%02d", last.hour, last.minute);
         }
     } else {
-        LEFT(28, 158, 184, notice ? ACCENT : MUTED, "%s", notice ? notice : "暂无记录");
+        CENTER(x, 191, 101, MUTED, "暂无记录");
     }
 }
 
 static void draw_home(const movement_view_t *view)
 {
-    home_heading(view);
-    if (!view->clock_ready && view->store_ready && view->buttons_ready) {
-        home_clock_setup();
+    heading("孕记", view->battery);
+    if (!view->clock_ready) {
+        home_clock_setup(view);
         return;
     }
 
-    const bool counts_ready = view->clock_ready && view->store_ready;
-    box(16, 76, 208, 109, 14, ROSE);
-    LEFT(28, 82, 184, ACCENT, "今日记录");
-    char count[12];
-    snprintf(count, sizeof(count), counts_ready ? "%u" : "--", view->home.today);
-    label(28, 102, 157, LV_TEXT_ALIGN_LEFT, &lv_font_montserrat_48, INK, "%s", count);
-    if (counts_ready) {
-        lv_point_t size;
-        lv_text_get_size(&size, count, &lv_font_montserrat_48, 0, 0, INT32_MAX, LV_TEXT_FLAG_NONE);
-        LEFT(36 + size.x, 125, 18, MUTED, "次");
-    }
-    box(28, 154, 184, 1, 0, GRID);
-    home_latest(view, counts_ready);
+    movement_date_t date = movement_date_decode(view->now);
+    int clock_y = 48;
+    int date_y = clock_y + movement_font_24.line_height - movement_font_24.base_line -
+                 movement_font_16.line_height + movement_font_16.base_line;
+    LEFT(16, date_y, 114, MUTED, "%d月%d日", date.month, date.day);
+    label(137, clock_y, 87, LV_TEXT_ALIGN_RIGHT, &movement_font_24, INK,
+          "%02d:%02d", date.hour, date.minute);
+    draw_home_tile(view, MOVEMENT_FETAL, 16);
+    draw_home_tile(view, MOVEMENT_CONTRACTION, 123);
 
-    box(16, 193, 208, 43, 10, SHEET);
-    box(119, 202, 1, 25, 0, GRID);
-    LEFT(28, 193, 88, MUTED, "近60分钟");
-    LEFT(132, 193, 80, MUTED, "昨日");
-    if (counts_ready) {
-        LEFT(28, 213, 88, INK, "%u 次", view->home.recent_hour);
-        LEFT(132, 213, 80, INK, "%u 次", view->home.yesterday);
-    } else {
-        LEFT(28, 213, 88, MUTED, "--");
-        LEFT(132, 213, 80, MUTED, "--");
+    box(16, 225, 208, 27, 7, SHEET);
+    LEFT(20, 228, 66, MUTED, "近60分钟");
+    CENTER(86, 228, 70, ACCENT, "胎动%u", view->home.recent_hour[MOVEMENT_FETAL]);
+    CENTER(156, 228, 68, CONTRACTION, "宫缩%u", view->home.recent_hour[MOVEMENT_CONTRACTION]);
+    const char *message = status(view);
+    CENTER(16, 266, 208, message ? ACCENT : MUTED, "%s", message ? message : "长按上/下键标记较强");
+    CENTER(16, 289, 208, INK, "长按 OK 打开菜单");
+}
+
+static void tab(int x, int y, int width, const char *title, bool selected)
+{
+    box(x, y, width, 23, 6, selected ? ROSE : SHEET);
+    CENTER(x, y + 1, width, selected ? ACCENT : MUTED, "%s", title);
+}
+
+static void totals(const movement_stats_t *stats)
+{
+    box(16, 81, 208, 25, 7, SHEET);
+    CENTER(16, 83, 104, ACCENT, "胎动 %u 次", stats->total[MOVEMENT_FETAL]);
+    box(120, 86, 1, 15, 0, GRID);
+    CENTER(121, 83, 103, CONTRACTION, "宫缩 %u 次", stats->total[MOVEMENT_CONTRACTION]);
+}
+
+enum { CHART_LEFT = 32, CHART_RIGHT = 222, CHART_TOP = 132, CHART_BOTTOM = 208 };
+
+static int chart_y(unsigned count, unsigned maximum)
+{
+    unsigned height = count * (CHART_BOTTOM - CHART_TOP) / maximum;
+    return CHART_BOTTOM - (int)(count && !height ? 1 : height);
+}
+
+static void chart_legend(unsigned reference, bool weekly)
+{
+    box(22, 115, 7, 10, 2, BAR_MUTED);
+    LEFT(34, 109, 42, INK, "胎动");
+    box(80, 119, 15, 2, 1, CONTRACTION);
+    box(85, 116, 6, 6, 3, CONTRACTION);
+    LEFT(102, 109, 42, INK, "宫缩");
+    if (reference) {
+        RIGHT(144, 109, 80, REFERENCE_LINE, weekly ? "日参考%u" : "时参考%u", reference);
+    }
+}
+
+static void axis_label(int x, const char *label_text)
+{
+    label(x - 15, 211, 30, LV_TEXT_ALIGN_CENTER, &lv_font_montserrat_12, MUTED, "%s", label_text);
+}
+
+static void chart_axes(const movement_view_t *view, bool weekly, unsigned bins, unsigned maximum)
+{
+    int width = CHART_RIGHT - CHART_LEFT;
+    for (unsigned tick = 0; tick <= 3; ++tick) {
+        unsigned value = tick * maximum / 3;
+        int y = chart_y(value, maximum);
+        box(CHART_LEFT, y, width, 1, 0, tick ? GRID : MUTED);
+        label(4, y - 7, 24, LV_TEXT_ALIGN_RIGHT, &lv_font_montserrat_12, MUTED, "%u", value);
+    }
+    box(CHART_LEFT, CHART_TOP, 1, CHART_BOTTOM - CHART_TOP, 0, MUTED);
+
+    char text[16];
+    if (weekly) {
+        for (unsigned i = 0; i < bins; ++i) {
+            int day = view->week_start + (int)i;
+            movement_date_t date = movement_date_decode(movement_day_range(day).start);
+            snprintf(text, sizeof(text), "%02u", (unsigned)date.day);
+            int x = CHART_LEFT + (int)(2 * i + 1) * width / (int)(2 * bins);
+            if (day == view->selected_day) {
+                box(x - 9, 211, 18, 15, 4, ROSE);
+            }
+            axis_label(x, text);
+        }
+        return;
     }
 
-    const bool can_record = counts_ready && view->buttons_ready;
-    enum { record_width = 132, record_x = (240 - record_width) / 2, record_y = 245 };
-    if (can_record && !view->record_wait_seconds) {
-        box(record_x, record_y, record_width, 38, 10, pink_palette.accent);
-        LEFT(record_x + 20, record_y + 9, 53, pink_palette.paper, "记一笔");
-        RIGHT(record_x + 76, record_y + 9, 36, pink_palette.rose, "中键");
-    } else {
-        home_button_frame(record_x, record_y, record_width);
-        if (can_record) {
-            CENTER(record_x, record_y + 9, record_width, ACCENT, "%u 秒后可记", view->record_wait_seconds);
+    unsigned ticks = view->recent_chart ? 3 : 4;
+    for (unsigned i = 0; i <= ticks; ++i) {
+        int x = CHART_LEFT + (int)i * width / (int)ticks;
+        if (i && i < ticks) {
+            box(x, CHART_TOP, 1, CHART_BOTTOM - CHART_TOP, 0, GRID);
+        }
+        if (view->recent_chart) {
+            uint32_t span = view->chart_range.end - view->chart_range.start - 1;
+            uint32_t stamp = view->chart_range.start + span * i / ticks;
+            snprintf(text, sizeof(text), "%02u:%02u", (unsigned)(stamp % MOVEMENT_DAY / MOVEMENT_HOUR),
+                     (unsigned)(stamp % MOVEMENT_HOUR / 60));
         } else {
-            CENTER(record_x, record_y + 9, record_width, MUTED, "记录不可用");
+            snprintf(text, sizeof(text), "%02u", i * 6);
+        }
+        axis_label(x, text);
+    }
+}
+
+static void draw_contraction_line(unsigned points)
+{
+    if (points < 2) {
+        return;
+    }
+    if (!s_contraction_line) {
+        s_contraction_line = lv_line_create(s_foreground);
+        plain(s_contraction_line);
+        lv_obj_set_pos(s_contraction_line, 0, 0);
+        lv_obj_set_size(s_contraction_line, 240, 320);
+        lv_obj_set_style_line_width(s_contraction_line, 2, 0);
+    }
+    lv_obj_set_style_line_color(s_contraction_line, lv_color_hex(CONTRACTION), 0);
+    lv_line_set_points(s_contraction_line, s_contraction_points, points);
+    lv_obj_remove_flag(s_contraction_line, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void combined_chart(const movement_view_t *view, bool weekly)
+{
+    const movement_stats_t *stats = &view->stats;
+    unsigned bins = weekly ? (unsigned)(view->week_end - view->week_start + 1) :
+                    view->recent_chart ? MOVEMENT_RECENT_BINS : MOVEMENT_HOURS_PER_DAY;
+    unsigned reference = weekly ? view->settings.daily_reference :
+                         view->recent_chart ? 0 : view->settings.hourly_reference;
+    unsigned maximum = reference;
+    for (unsigned kind = 0; kind < MOVEMENT_KIND_COUNT; ++kind) {
+        for (unsigned i = 0; i < bins; ++i) {
+            if (stats->bins[kind][i] > maximum) {
+                maximum = stats->bins[kind][i];
+            }
         }
     }
-    if (view->buttons_ready) {
-        CENTER(12, 290, 216, MUTED, "上键趋势  长按菜单  下键今日");
+    unsigned step = maximum ? (maximum + 2) / 3 : 1;
+    if (step >= 5) {
+        step = ((step + 4) / 5) * 5;
+    }
+    maximum = step * 3;
+
+    chart_legend(reference, weekly);
+    chart_axes(view, weekly, bins, maximum);
+    if (reference) {
+        box(CHART_LEFT, chart_y(reference, maximum), CHART_RIGHT - CHART_LEFT, 1, 0, REFERENCE_LINE);
+    }
+    unsigned points = bins;
+    if (!weekly && !view->recent_chart) {
+        points = view->now % MOVEMENT_DAY / MOVEMENT_HOUR + 1;
+    }
+    int width = CHART_RIGHT - CHART_LEFT;
+    int bar_width = width / (int)bins - 3;
+    if (bar_width > 16) {
+        bar_width = 16;
+    }
+    for (unsigned i = 0; i < bins; ++i) {
+        int x = CHART_LEFT + (int)(2 * i + 1) * width / (int)(2 * bins);
+        unsigned fetal = stats->bins[MOVEMENT_FETAL][i];
+        unsigned contraction = stats->bins[MOVEMENT_CONTRACTION][i];
+        if (fetal) {
+            int y = chart_y(fetal, maximum);
+            int height = y < CHART_BOTTOM ? CHART_BOTTOM - y : 1;
+            box(x - bar_width / 2, CHART_BOTTOM - height, bar_width, height, 1, BAR_MUTED);
+        }
+        if (contraction) {
+            int y = chart_y(contraction, maximum);
+            box(x - 2, y - 2, 5, 5, 3, CONTRACTION);
+        }
+        s_contraction_points[i] = (lv_point_precise_t){x, chart_y(contraction, maximum)};
+        if ((fetal || contraction) && i >= points) {
+            points = i + 1;
+        }
+    }
+    if (stats->total[MOVEMENT_CONTRACTION]) {
+        draw_contraction_line(points);
     }
 }
 
-static int count_height(unsigned count, unsigned scale, int plot_height)
+static void draw_today(const movement_view_t *view)
 {
-    return count ? 1 + (int)(count * (plot_height - 1) / scale) : 0;
-}
+    heading("今日统计", view->battery);
+    if (view->selected_day < 0) {
+        CENTER(16, 125, 208, MUTED, "校时后查看今日统计");
+        footer(NULL);
+        return;
+    }
+    date_line(view->selected_day);
+    tab(109, 52, 40, "全天", !view->recent_chart);
+    tab(151, 52, 73, "近60分钟", view->recent_chart);
+    totals(&view->stats);
+    combined_chart(view, false);
 
-static void reference_legend(const char *unit, unsigned count)
-{
-    char text[32];
-    snprintf(text, sizeof(text), "%s %u 次", unit, count);
-    lv_point_t size;
-    lv_text_get_size(&size, text, &movement_font_16, 0, 0, INT32_MAX, LV_TEXT_FLAG_NONE);
-    int x = 222 - size.x;
-    box(x - 13, 69, 8, 1, 0, REFERENCE_LINE);
-    LEFT(x, 59, size.x, MUTED, "%s", text);
+    box(16, 230, 101, 45, 7, ROSE);
+    box(123, 230, 101, 45, 7, LILAC);
+    CENTER(16, 230, 101, INK, "胎动峰值");
+    CENTER(123, 230, 101, INK, "最近宫缩间隔");
+    char peak[sizeof("4294967295")], interval[sizeof("4294967295")] = "--";
+    snprintf(peak, sizeof(peak), "%u", view->stats.fetal_peak);
+    metric_value(16, 248, 101, peak, view->recent_chart ? "次/10分" : "次/小时", &movement_font_24, ACCENT);
+    const char *unit = "";
+    if (view->stats.has_interval) {
+        uint32_t seconds = view->stats.contraction_interval;
+        unit = seconds < 60 ? "秒" : "分钟";
+        snprintf(interval, sizeof(interval), "%u", (unsigned)(seconds < 60 ? seconds : seconds / 60));
+    }
+    metric_value(123, 248, 101, interval, unit, &movement_font_24, CONTRACTION);
+    CENTER(16, 280, 208, INK, "上下切换 · OK 明细");
+    CENTER(16, 298, 208, MUTED, "长按 OK 返回");
 }
 
 static void draw_week(const movement_view_t *view)
 {
-    enum { chart_bottom = 230, chart_height = 65 };
     heading("七日趋势", view->battery);
     if (view->selected_day < 0) {
-        LEFT(18, 59, 204, MUTED, "暂无记录");
+        CENTER(16, 125, 208, MUTED, "暂无记录");
         footer(NULL);
         return;
     }
-    int start = view->week_end - MOVEMENT_WEEK_DAYS + 1;
-    date_line(view->selected_day);
-    box(16, 86, 208, 55, 9, ROSE);
-    LEFT(26, 90, 190, ACCENT, "合计 %u 次", view->week.total);
-    unsigned mean_tenths = (view->week.total * 10 + MOVEMENT_WEEK_DAYS / 2) / MOVEMENT_WEEK_DAYS;
-    LEFT(26, 113, 190, INK, "日均 %u.%u / 有记录 %u 天",
-         mean_tenths / 10, mean_tenths % 10, view->week.recorded_days);
 
-    unsigned reference = view->store_ready ? view->settings.daily_reference : 0;
-    unsigned scale = reference;
-    for (int i = 0; i < MOVEMENT_WEEK_DAYS; ++i) {
-        if (view->week.counts[i] > scale) {
-            scale = view->week.counts[i];
-        }
-    }
-    int reference_y = chart_bottom - count_height(reference, scale, chart_height);
-    box(18, chart_bottom, 204, 1, 0, GRID);
-    if (reference) {
-        reference_legend("每日", reference);
-        box(18, reference_y, 204, 1, 0, REFERENCE_LINE);
-    }
-    for (int i = 0; i < MOVEMENT_WEEK_DAYS; ++i) {
-        int x = 18 + 29 * i;
-        int day = start + i;
-        bool selected = day == view->selected_day;
-        unsigned count = view->week.counts[i];
-        int height = count_height(count, scale, chart_height);
-        if (height) {
-            box(x + 5, chart_bottom - height, 19, height, 3, selected ? ACCENT : BAR_MUTED);
-        }
-        int count_y = 215 - height;
-        int line_height = lv_font_montserrat_12.line_height;
-        if (reference && reference_y >= count_y && reference_y < count_y + line_height) {
-            count_y = reference_y - line_height - 1;
-        }
-        label(x, count_y, 29, LV_TEXT_ALIGN_CENTER, &lv_font_montserrat_12,
-              selected ? ACCENT : INK, day < 0 ? "-" : "%u", count);
-        if (day >= 0) {
-            if (selected) {
-                box(x + 3, 233, 23, 18, 5, ROSE);
-            }
-            movement_date_t date = movement_date_decode((uint32_t)day * MOVEMENT_DAY);
-            label(x, 236, 29, LV_TEXT_ALIGN_CENTER, &lv_font_montserrat_12,
-                  selected ? ACCENT : MUTED, "%02d", date.day);
-        }
-    }
-    footer("上下选日 长按换周 中键分布");
-}
+    movement_date_t first = movement_date_decode(view->chart_range.start);
+    movement_date_t last = movement_date_decode(view->chart_range.end - 1);
+    LEFT(16, 54, 208, MUTED, "%d月%d日–%d月%d日", first.month, first.day, last.month, last.day);
+    totals(&view->stats);
+    combined_chart(view, true);
 
-static void first_and_last(const movement_day_stats_t *day, int y)
-{
-    movement_date_t first = movement_date_decode(day->first);
-    movement_date_t last = movement_date_decode(day->last);
-    LEFT(26, y, 87, MUTED, "首次");
-    LEFT(26, y + 19, 87, INK, "%02d:%02d:%02d", first.hour, first.minute, first.second);
-    RIGHT(126, y, 88, MUTED, "末次");
-    RIGHT(126, y + 19, 88, INK, "%02d:%02d:%02d", last.hour, last.minute, last.second);
-}
-
-static void daily_meter(unsigned total, unsigned reference)
-{
-    enum { x = 148, y = 138, width = 65 };
-    unsigned scale = total > reference ? total : reference;
-    int marker = (width - 1) * reference / scale;
-    LEFT(26, 129, 117, MUTED, "每日参考 %u 次", reference);
-    box(x, y, width, 3, 1, GRID);
-    if (total) {
-        int fill_width = 1 + (width - 1) * total / scale;
-        box(x, y, fill_width, 3, 1, BAR_MUTED);
-    }
-    box(x + marker, y - 2, 1, 7, 0, REFERENCE_LINE);
-}
-
-static void draw_day_chart(const movement_day_stats_t *day, bool compact,
-                           unsigned hourly_reference, unsigned daily_reference)
-{
-    enum { chart_x = 23, hour_spacing = 8, bar_width = 6, card_top = 83 };
-    int extra = daily_reference ? 20 : 0;
-    int chart_top = 134 + extra;
-    int chart_bottom = (compact ? 174 : 202) + extra;
-    unsigned peak = 0;
-    int peak_hour = 0;
-    for (int hour = 0; hour < MOVEMENT_HOURS_PER_DAY; ++hour) {
-        if (day->hours[hour] > peak) {
-            peak = day->hours[hour];
-            peak_hour = hour;
-        }
-    }
-    box(16, card_top, 208, chart_bottom + 21 - card_top, 10, SHEET);
-    LEFT(26, 86, 93, MUTED, "当日记录");
-    label(26, 102, 99, LV_TEXT_ALIGN_LEFT, &movement_font_24, INK, "%u 次", day->total);
-    if (peak) {
-        RIGHT(111, 86, 103, MUTED, "峰值 %u 次", peak);
-        label(111, 102, 103, LV_TEXT_ALIGN_RIGHT, &movement_font_24, ACCENT, "%02d:00", peak_hour);
-    }
-    if (daily_reference) {
-        daily_meter(day->total, daily_reference);
-    }
-
-    int chart_width = MOVEMENT_HOURS_PER_DAY * hour_spacing;
-    unsigned scale = peak > hourly_reference ? peak : hourly_reference;
-    box(chart_x, chart_bottom, chart_width, 1, 0, GRID);
-    if (hourly_reference) {
-        reference_legend("每小时", hourly_reference);
-        int height = count_height(hourly_reference, scale, chart_bottom - chart_top);
-        box(chart_x, chart_bottom - height, chart_width, 1, 0, REFERENCE_LINE);
-    }
-    for (int hour = 0; hour < MOVEMENT_HOURS_PER_DAY; ++hour) {
-        int x = chart_x + hour * hour_spacing;
-        unsigned count = day->hours[hour];
-        if (count) {
-            int height = count_height(count, scale, chart_bottom - chart_top);
-            box(x, chart_bottom - height, bar_width, height, 1,
-                hour == peak_hour ? ACCENT : BAR_MUTED);
-        }
-        if (hour % 6 == 0 || hour == MOVEMENT_HOURS_PER_DAY - 1) {
-            label(x - 9, chart_bottom + 4, 24, LV_TEXT_ALIGN_CENTER, &lv_font_montserrat_12,
-                  MUTED, "%02d", hour);
-        }
-    }
-    if (day->total) {
-        first_and_last(day, chart_bottom + (daily_reference ? 20 : 24));
-    }
-}
-
-static void draw_hour_reference(const movement_hour_reference_t *reference, int y)
-{
-    box(16, y, 208, 39, 8, ROSE);
-    LEFT(26, y, 94, ACCENT, "下小时参考");
-    RIGHT(120, y, 94, MUTED, "%02u:00-%02u:00", reference->hour, reference->hour + 1);
-    if (reference->recorded_days < MOVEMENT_REFERENCE_MIN_DAYS) {
-        LEFT(26, y + 19, 188, MUTED, "同段记录不足 %u/%u 天",
-             reference->recorded_days, (unsigned)MOVEMENT_REFERENCE_MIN_DAYS);
-    } else {
-        LEFT(26, y + 19, 117, INK, "日均 %u.%u 次",
-             reference->mean_tenths / 10, reference->mean_tenths % 10);
-        RIGHT(140, y + 19, 74, MUTED, "样本 %u 天", reference->recorded_days);
-    }
-}
-
-static void draw_distribution(const movement_view_t *view)
-{
-    bool today = view->page == MOVEMENT_TODAY;
-    heading(today ? "今日分析" : "时段分布", view->battery);
-    if (view->selected_day < 0) {
-        const char *message = today ? "请先校时" : "暂无记录";
-        LEFT(18, 59, 204, MUTED, "%s", view->store_ready ? message : "存储异常，请重启");
-        footer(NULL);
-        return;
-    }
-    date_line(view->selected_day);
-    bool show_reference = today && view->store_ready && view->hour_reference.hour < MOVEMENT_HOURS_PER_DAY;
-    unsigned hourly_reference = view->store_ready ? view->settings.hourly_reference : 0;
-    unsigned daily_reference = view->store_ready ? view->settings.daily_reference : 0;
-    if (view->day.total || hourly_reference || daily_reference) {
-        draw_day_chart(&view->day, show_reference, hourly_reference, daily_reference);
-    } else {
-        box(16, 83, 208, 112, 10, SHEET);
-        CENTER(24, 127, 192, MUTED, view->store_ready ? "当天暂无记录" : "存储异常，请重启");
-    }
-    bool extended = show_reference && daily_reference;
-    if (show_reference) {
-        draw_hour_reference(&view->hour_reference, extended ? 254 : 239);
-    }
-    const char *hint = NULL;
-    if (!today) {
-        hint = view->day.total ? "上旧下新 中键明细" : "上旧下新";
-    } else if (view->day.total) {
-        hint = "中键明细";
-    }
-    bottom_hint(extended ? 296 : 280, hint, hint ? INK : MUTED);
+    movement_date_t date = movement_date_decode(movement_day_range(view->selected_day).start);
+    unsigned selected = view->selected_day - view->week_start;
+    box(16, 238, 208, 30, 7, SHEET);
+    LEFT(22, 243, 55, INK, "%02d/%02d", date.month, date.day);
+    CENTER(77, 243, 73, ACCENT, "胎动%u", view->stats.bins[MOVEMENT_FETAL][selected]);
+    CENTER(150, 243, 74, CONTRACTION, "宫缩%u", view->stats.bins[MOVEMENT_CONTRACTION][selected]);
+    CENTER(16, 277, 208, INK, "上下选日 · OK 明细");
+    CENTER(16, 297, 208, MUTED, "长按上/下键翻周");
 }
 
 static void draw_backup(const movement_view_t *view)
@@ -589,47 +615,63 @@ static void draw_times(const movement_view_t *view)
 {
     heading("记录明细", view->battery);
     if (view->selected_day >= 0) {
-        date_line(view->selected_day);
+        movement_date_t date = movement_date_decode(movement_day_range(view->selected_day).start);
+        LEFT(16, 65, 91, MUTED, "%d月%d日", date.month, date.day);
     }
-    if (!view->history_count) {
-        const char *message = view->selected_day < 0 ? "请先校时" : "当天暂无记录";
-        LEFT(18, 106, 204, MUTED, "%s", view->store_ready ? message : "存储异常，请重启");
-        footer(NULL);
-        return;
+    const movement_history_t *history = &view->history;
+    tab(109, 63, 37, "全部", view->filter == MOVEMENT_FILTER_ALL);
+    tab(148, 63, 37, "胎动", view->filter == MOVEMENT_FILTER_FETAL);
+    tab(187, 63, 37, "宫缩", view->filter == MOVEMENT_FILTER_CONTRACTION);
+    if (!history->count) {
+        CENTER(16, 132, 208, MUTED, "%s", view->store_ready ? "暂无记录" : "存储异常，请重启");
     }
-    for (unsigned i = 0; i < view->history_count; ++i) {
-        int y = 83 + 27 * i;
-        movement_date_t date = movement_date_decode(view->history[i]);
-        box(16, y, 208, 25, 5, i % 2 == 0 ? SHEET : ROSE);
-        LEFT(26, y + 2, 62, MUTED, "#%u", view->history_offset + i + 1);
-        RIGHT(96, y + 2, 115, INK, "%02d:%02d:%02d", date.hour, date.minute, date.second);
+    for (unsigned i = 0; i < history->count; ++i) {
+        movement_record_t record = history->records[i];
+        movement_kind_t kind = movement_record_kind(record);
+        movement_date_t date = movement_date_decode(record.stamp);
+        int y = 99 + 31 * (int)i;
+        box(16, y + 26, 208, 1, 0, GRID);
+        if ((int)(record.stamp / MOVEMENT_DAY) == view->selected_day) {
+            LEFT(18, y + 2, 66, INK, "%02d:%02d:%02d", date.hour, date.minute, date.second);
+        } else {
+            int time_y = y + 2 + (movement_font_16.line_height - lv_font_montserrat_12.line_height) / 2;
+            label(18, time_y, 66, LV_TEXT_ALIGN_LEFT, &lv_font_montserrat_12, INK,
+                  "%02d/%02d %02d:%02d", date.month, date.day, date.hour, date.minute);
+        }
+        LEFT(87, y + 2, 34, kind_color(kind), "%s", record_names[kind]);
+        LEFT(121, y + 2, 69, MUTED, "第%u次", history->ordinal[i]);
+        if (record.flags & MOVEMENT_RECORD_STRONG) {
+            RIGHT(191, y + 2, 33, MUTED, "较强");
+        }
     }
-    CENTER(18, 246, 204, MUTED, "第 %u / %u 页",
-           view->history_offset / MOVEMENT_HISTORY_ROWS + 1,
-           (view->day.total + MOVEMENT_HISTORY_ROWS - 1) / MOVEMENT_HISTORY_ROWS);
-    footer("上下键翻页");
+    footer("上下翻页 · OK 筛选");
+    unsigned pages = (history->total + MOVEMENT_HISTORY_ROWS - 1) / MOVEMENT_HISTORY_ROWS;
+    if (pages > 1) {
+        CENTER(16, 296, 208, MUTED, "%u/%u 页", history->page + 1, pages);
+    }
 }
 
 static void draw_menu(const movement_view_t *view)
 {
     static const char *const options[MOVEMENT_MENU_ITEM_COUNT] = {
-        [MOVEMENT_MENU_UNDO] = "撤销最近一笔",
-        [MOVEMENT_MENU_CLOCK] = "校准设备时间",
+        [MOVEMENT_MENU_UNDO] = "撤销上次记录",
+        [MOVEMENT_MENU_TODAY] = "今日统计",
+        [MOVEMENT_MENU_WEEK] = "7日趋势",
         [MOVEMENT_MENU_BACKUP] = "导出与导入",
         [MOVEMENT_MENU_SETTINGS] = "设置",
     };
-    heading("记录选项", view->battery);
+    heading("菜单", view->battery);
     for (int item = 0; item < MOVEMENT_MENU_ITEM_COUNT; ++item) {
-        int y = 76 + 42 * item;
+        int y = 70 + 34 * item;
         bool selected = view->menu_item == (movement_menu_item_t)item;
-        box(16, y, 208, 36, 8, selected ? ROSE : SHEET);
-        LEFT(30, y + 8, 172, selected ? ACCENT : INK, "%s", options[item]);
+        box(16, y, 208, 31, 7, selected ? ROSE : SHEET);
+        LEFT(27, y + 5, 182, selected ? ACCENT : INK, "%s", options[item]);
     }
     const char *message = status(view);
     if (message) {
-        CENTER(18, 244, 204, ACCENT, "%s", message);
+        CENTER(16, 244, 208, ACCENT, "%s", message);
     }
-    footer("上下选择 中键进入");
+    footer("上下选择 · OK 确认");
 }
 
 static void editable_value_row(int y, int height, const char *name, const char *value, bool selected, bool editing)
@@ -646,14 +688,16 @@ static void editable_value_row(int y, int height, const char *name, const char *
 static void draw_settings(const movement_view_t *view)
 {
     static const char *const names[] = {
+        [MOVEMENT_SETTING_CLOCK] = "校时",
         [MOVEMENT_SETTING_THEME] = "主题",
         [MOVEMENT_SETTING_VOLUME] = "记录提示音",
         [MOVEMENT_SETTING_BRIGHTNESS] = "屏幕亮度",
         [MOVEMENT_SETTING_RECORD_GUARD] = "防误记录",
         [MOVEMENT_SETTING_HOURLY_REFERENCE] = "每小时参考",
         [MOVEMENT_SETTING_DAILY_REFERENCE] = "每日参考",
+        [MOVEMENT_SETTING_CLEAR] = "清空记录",
     };
-    enum { row_top = 68, row_step = 25, row_height = 23 };
+    enum { row_top = 58, row_step = 24, row_height = 22 };
     const movement_settings_editor_t *editor = &view->setting_editor;
     char volume[5], brightness[5];
     char hourly[sizeof("65535 次")], daily[sizeof("65535 次")];
@@ -662,42 +706,31 @@ static void draw_settings(const movement_view_t *view)
     snprintf(hourly, sizeof(hourly), "%u 次", (unsigned)view->settings.hourly_reference);
     snprintf(daily, sizeof(daily), "%u 次", (unsigned)view->settings.daily_reference);
     const char *values[] = {
+        [MOVEMENT_SETTING_CLOCK] = ">",
         [MOVEMENT_SETTING_THEME] = view->settings.theme == MOVEMENT_THEME_DARK ? "暗黑" : "粉亮",
         [MOVEMENT_SETTING_VOLUME] = view->settings.volume ? volume : "静音",
         [MOVEMENT_SETTING_BRIGHTNESS] = brightness,
         [MOVEMENT_SETTING_RECORD_GUARD] = view->settings.record_guard_disabled ? "关闭" : "1 分钟",
         [MOVEMENT_SETTING_HOURLY_REFERENCE] = view->settings.hourly_reference ? hourly : "关闭",
         [MOVEMENT_SETTING_DAILY_REFERENCE] = view->settings.daily_reference ? daily : "关闭",
+        [MOVEMENT_SETTING_CLEAR] = "",
     };
     heading("设置", view->battery);
     for (unsigned field = 0; field < sizeof(names) / sizeof(names[0]); ++field) {
-        int y = row_top + row_step * (int)field;
         bool selected = editor->field == (movement_setting_field_t)field;
-        editable_value_row(y, row_height, names[field], values[field], selected, selected && editor->editing);
+        editable_value_row(row_top + row_step * (int)field, row_height, names[field], values[field],
+                           selected, selected && editor->editing);
     }
 
-    int save_y = row_top + row_step * MOVEMENT_SETTING_SAVE;
-    bool ready_to_save = editor->field == MOVEMENT_SETTING_SAVE;
-    box(16, save_y, 208, row_height, 8, ready_to_save ? INK : SHEET);
-    CENTER(18, save_y + 1, 204, ready_to_save ? SHEET : MUTED, "保存设置");
-    int clear_y = row_top + row_step * MOVEMENT_SETTING_CLEAR;
-    bool ready_to_clear = editor->field == MOVEMENT_SETTING_CLEAR;
-    box(16, clear_y, 208, row_height, 8, ready_to_clear ? ROSE : SHEET);
-    CENTER(18, clear_y + 1, 204, ready_to_clear ? ACCENT : MUTED, "清空记录");
-
-    const char *hint = editor->editing ? "上下调整 中键确认" : "上下选择 中键进入";
-    if (!view->store_ready) {
-        hint = "清空未完成，请重启";
-    } else if (editor->editing &&
-               (editor->field == MOVEMENT_SETTING_HOURLY_REFERENCE || editor->field == MOVEMENT_SETTING_DAILY_REFERENCE)) {
-        hint = "上下±1 长按±10 中键确认";
-    } else if (ready_to_clear) {
-        hint = view->notice == MOVEMENT_NOTICE_CLEARED || view->notice == MOVEMENT_NOTICE_NO_RECORD
-               ? status(view) : "上下选择 中键进入";
-    } else if (ready_to_save) {
-        hint = view->notice == MOVEMENT_NOTICE_SETTINGS_SAVE_FAILED ? "保存失败，按中键重试" : "上下选择 中键保存";
+    const char *message = status(view);
+    CENTER(16, 255, 208, message ? ACCENT : MUTED, "%s", message ? message : "更改自动保存");
+    box(16, 279, 208, 1, 0, GRID);
+    const char *hint = editor->editing ? "上下调整 · OK 完成" : "上下选择 · OK 操作";
+    if (editor->editing &&
+        (editor->field == MOVEMENT_SETTING_HOURLY_REFERENCE || editor->field == MOVEMENT_SETTING_DAILY_REFERENCE)) {
+        hint = "上下±1 长按±10 · OK 完成";
     }
-    footer(hint);
+    bottom_hint(284, hint, INK);
 }
 
 static void draw_clear_records(const movement_view_t *view)
@@ -752,11 +785,15 @@ static void draw_clock(const movement_view_t *view)
 static void draw_undo(const movement_view_t *view)
 {
     heading("撤销记录", view->battery);
-    movement_date_t date = movement_date_decode(view->latest);
-    box(16, 93, 208, 105, 12, ROSE);
-    CENTER(18, 104, 204, ACCENT, "删除最近记录？");
-    CENTER(18, 137, 204, INK, "%04d-%02d-%02d", date.year, date.month, date.day);
-    CENTER(18, 162, 204, INK, "%02d:%02d:%02d", date.hour, date.minute, date.second);
+    movement_date_t date = movement_date_decode(view->latest.stamp);
+    movement_kind_t kind = movement_record_kind(view->latest);
+    uint32_t color = kind_color(kind);
+    box(16, 83, 208, 131, 12, kind == MOVEMENT_FETAL ? ROSE : LILAC);
+    CENTER(18, 96, 204, INK, "删除最近记录？");
+    CENTER(18, 124, 204, color, "%s%s", record_names[kind],
+           view->latest.flags & MOVEMENT_RECORD_STRONG ? " · 较强" : "");
+    CENTER(18, 152, 204, INK, "%04d-%02d-%02d", date.year, date.month, date.day);
+    CENTER(18, 180, 204, INK, "%02d:%02d:%02d", date.hour, date.minute, date.second);
     action("中键确认撤销", view->store_ready, true);
 }
 
@@ -772,14 +809,17 @@ void movement_ui_draw(const movement_view_t *view)
         lv_obj_clean(s_foreground);
         memset(s_boxes, 0, sizeof(s_boxes));
         memset(s_labels, 0, sizeof(s_labels));
+        s_contraction_line = NULL;
         s_last_page = view->page;
     }
     s_box_count = s_label_count = 0;
+    if (s_contraction_line) {
+        lv_obj_add_flag(s_contraction_line, LV_OBJ_FLAG_HIDDEN);
+    }
     switch (view->page) {
     case MOVEMENT_HOME: draw_home(view); break;
     case MOVEMENT_WEEK: draw_week(view); break;
-    case MOVEMENT_HOURS_VIEW:
-    case MOVEMENT_TODAY: draw_distribution(view); break;
+    case MOVEMENT_TODAY: draw_today(view); break;
     case MOVEMENT_TIMES: draw_times(view); break;
     case MOVEMENT_MENU: draw_menu(view); break;
     case MOVEMENT_SETTINGS: draw_settings(view); break;

@@ -1,5 +1,8 @@
 #include "movement_log.h"
 
+// 2020–2099 spans 80 years with 20 leap days.
+enum { CALENDAR_DAYS = 80 * 365 + 20 };
+
 static bool leap_year(int year)
 {
     return year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
@@ -33,8 +36,7 @@ bool movement_date_encode(movement_date_t date, uint32_t *stamp)
 
 bool movement_stamp_valid(uint32_t stamp)
 {
-    // 2020–2099 spans 80 years with 20 leap days.
-    return stamp < (80u * 365 + 20) * MOVEMENT_DAY;
+    return stamp < (uint32_t)CALENDAR_DAYS * MOVEMENT_DAY;
 }
 
 movement_date_t movement_date_decode(uint32_t stamp)
@@ -92,18 +94,31 @@ void movement_date_adjust(movement_date_t *date, movement_date_field_t field, in
     }
 }
 
+_Static_assert(sizeof(movement_record_t) == 5, "Keep the record layout compact");
+
+bool movement_record_valid(movement_record_t record)
+{
+    return movement_stamp_valid(record.stamp) && !(record.flags & ~MOVEMENT_RECORD_FLAGS);
+}
+
 unsigned movement_slot(uint32_t sequence)
 {
     return (sequence - 1) % MOVEMENT_CAPACITY;
 }
 
-bool movement_restore_add(movement_log_t *log, movement_restore_t *restore,
-                          uint32_t sequence, uint32_t stamp)
+static void write_slot(movement_log_t *log, uint32_t sequence, movement_record_t record)
 {
-    if (!sequence || !movement_stamp_valid(stamp) || log->slots[movement_slot(sequence)]) {
+    ++record.stamp;
+    log->slots[movement_slot(sequence)] = record;
+}
+
+bool movement_restore_add(movement_log_t *log, movement_restore_t *restore,
+                          uint32_t sequence, movement_record_t record)
+{
+    if (!sequence || !movement_record_valid(record) || log->slots[movement_slot(sequence)].stamp) {
         return false;
     }
-    log->slots[movement_slot(sequence)] = stamp + 1;
+    write_slot(log, sequence, record);
     if (!restore->count || sequence < restore->first_sequence) {
         restore->first_sequence = sequence;
     }
@@ -125,13 +140,12 @@ bool movement_restore_finish(movement_log_t *log, const movement_restore_t *rest
     return true;
 }
 
-bool movement_log_append(movement_log_t *log, uint32_t stamp)
+bool movement_log_append(movement_log_t *log, movement_record_t record)
 {
-    if (log->last_sequence == UINT32_MAX || !movement_stamp_valid(stamp)) {
+    if (log->last_sequence == UINT32_MAX || !movement_record_valid(record)) {
         return false;
     }
-    ++log->last_sequence;
-    log->slots[movement_slot(log->last_sequence)] = stamp + 1;
+    write_slot(log, ++log->last_sequence, record);
     if (log->count < MOVEMENT_CAPACITY) {
         ++log->count;
     }
@@ -143,24 +157,17 @@ bool movement_log_undo(movement_log_t *log)
     if (!log->count) {
         return false;
     }
-    log->slots[movement_slot(log->last_sequence)] = 0;
+    log->slots[movement_slot(log->last_sequence)] = (movement_record_t){0};
     --log->count;
     log->last_sequence = log->count ? log->last_sequence - 1 : 0;
     return true;
 }
 
-static uint32_t newest_first(const movement_log_t *log, unsigned index)
+movement_record_t movement_log_record(const movement_log_t *log, unsigned offset)
 {
-    return log->slots[movement_slot(log->last_sequence - index)] - 1;
-}
-
-bool movement_log_latest(const movement_log_t *log, uint32_t *stamp)
-{
-    if (!log->count) {
-        return false;
-    }
-    *stamp = newest_first(log, 0);
-    return true;
+    movement_record_t record = log->slots[movement_slot(log->last_sequence - offset)];
+    --record.stamp;
+    return record;
 }
 
 unsigned movement_record_wait_elapsed(int64_t elapsed_us)
@@ -172,13 +179,14 @@ unsigned movement_record_wait_elapsed(int64_t elapsed_us)
     return seconds < MOVEMENT_RECORD_GUARD_SECONDS ? MOVEMENT_RECORD_GUARD_SECONDS - (unsigned)seconds : 0;
 }
 
-unsigned movement_log_record_wait(const movement_log_t *log, uint32_t now)
+unsigned movement_log_record_wait(const movement_log_t *log, uint32_t now, movement_kind_t kind)
 {
     unsigned wait = 0;
     for (unsigned i = 0; i < log->count; ++i) {
-        uint32_t stamp = newest_first(log, i);
-        if (stamp <= now && now - stamp < MOVEMENT_RECORD_GUARD_SECONDS) {
-            unsigned remaining = MOVEMENT_RECORD_GUARD_SECONDS - (now - stamp);
+        movement_record_t record = movement_log_record(log, i);
+        if (movement_record_kind(record) == kind && record.stamp <= now &&
+            now - record.stamp < MOVEMENT_RECORD_GUARD_SECONDS) {
+            unsigned remaining = MOVEMENT_RECORD_GUARD_SECONDS - (now - record.stamp);
             if (remaining > wait) {
                 wait = remaining;
             }
@@ -187,95 +195,70 @@ unsigned movement_log_record_wait(const movement_log_t *log, uint32_t now)
     return wait;
 }
 
+movement_range_t movement_day_range(int day)
+{
+    if (day < 0 || day >= CALENDAR_DAYS) {
+        return (movement_range_t){0};
+    }
+    return (movement_range_t){(uint32_t)day * MOVEMENT_DAY, (uint32_t)(day + 1) * MOVEMENT_DAY};
+}
+
+movement_range_t movement_recent_range(uint32_t now)
+{
+    uint32_t end = now + 1;
+    return (movement_range_t){end > MOVEMENT_HOUR ? end - MOVEMENT_HOUR : 0, end};
+}
+
 movement_home_stats_t movement_home_stats(const movement_log_t *log, uint32_t now)
 {
     movement_home_stats_t result = {0};
-    int today = now / MOVEMENT_DAY;
+    uint32_t today = now / MOVEMENT_DAY;
+    movement_range_t recent = movement_recent_range(now);
     for (unsigned i = 0; i < log->count; ++i) {
-        uint32_t stamp = newest_first(log, i);
-        int day = stamp / MOVEMENT_DAY;
-        result.today += day == today;
-        result.yesterday += day == today - 1;
-        result.recent_hour += stamp <= now && now - stamp < MOVEMENT_HOUR;
-    }
-    return result;
-}
-
-movement_week_stats_t movement_week_stats(const movement_log_t *log, int end_day)
-{
-    movement_week_stats_t result = {0};
-    int start_day = end_day - MOVEMENT_WEEK_DAYS + 1;
-    for (unsigned i = 0; i < log->count; ++i) {
-        int day = newest_first(log, i) / MOVEMENT_DAY;
-        if (day >= start_day && day <= end_day) {
-            unsigned *count = &result.counts[day - start_day];
-            result.recorded_days += *count == 0;
-            ++*count;
-            ++result.total;
+        movement_record_t record = movement_log_record(log, i);
+        movement_kind_t kind = movement_record_kind(record);
+        result.today[kind] += record.stamp / MOVEMENT_DAY == today;
+        result.recent_hour[kind] += record.stamp >= recent.start && record.stamp < recent.end;
+        if (!result.has_latest[kind] || record.stamp > result.latest[kind].stamp) {
+            result.has_latest[kind] = true;
+            result.latest[kind] = record;
         }
     }
     return result;
 }
 
-movement_day_stats_t movement_day_stats(const movement_log_t *log, int day)
+movement_stats_t movement_range_stats(const movement_log_t *log, movement_range_t range, unsigned bin_seconds)
 {
-    movement_day_stats_t result = {0};
+    movement_stats_t stats = {0};
+    if (range.end <= range.start || !bin_seconds ||
+        (range.end - range.start - 1) / bin_seconds >= MOVEMENT_HOURS_PER_DAY) {
+        return stats;
+    }
+
+    uint32_t last = 0, previous = 0;
     for (unsigned i = 0; i < log->count; ++i) {
-        uint32_t stamp = newest_first(log, i);
-        if ((int)(stamp / MOVEMENT_DAY) != day) {
+        movement_record_t record = movement_log_record(log, i);
+        if (record.stamp < range.start || record.stamp >= range.end) {
             continue;
         }
-        if (result.total == 0 || stamp < result.first) {
-            result.first = stamp;
-        }
-        if (result.total == 0 || stamp > result.last) {
-            result.last = stamp;
-        }
-        ++result.total;
-        ++result.hours[stamp % MOVEMENT_DAY / MOVEMENT_HOUR];
-    }
-    return result;
-}
-
-movement_hour_reference_t movement_next_hour_reference(const movement_log_t *log, uint32_t now)
-{
-    movement_hour_reference_t result = {.hour = now % MOVEMENT_DAY / MOVEMENT_HOUR + 1};
-    if (result.hour == MOVEMENT_HOURS_PER_DAY) {
-        return result;
-    }
-
-    int today = (int)(now / MOVEMENT_DAY);
-    bool matched[MOVEMENT_REFERENCE_LOOKBACK_DAYS] = {0};
-    unsigned total = 0;
-    for (unsigned i = 0; i < log->count; ++i) {
-        uint32_t stamp = newest_first(log, i);
-        int age = today - (int)(stamp / MOVEMENT_DAY);
-        if (age <= 0 || age > MOVEMENT_REFERENCE_LOOKBACK_DAYS ||
-            stamp % MOVEMENT_DAY / MOVEMENT_HOUR != result.hour) {
-            continue;
-        }
-        ++total;
-        result.recorded_days += !matched[age - 1];
-        matched[age - 1] = true;
-    }
-    if (result.recorded_days >= MOVEMENT_REFERENCE_MIN_DAYS) {
-        result.mean_tenths = (total * 10 + result.recorded_days / 2) / result.recorded_days;
-    }
-    return result;
-}
-
-bool movement_adjacent_day(const movement_log_t *log, int day, int direction, int *result)
-{
-    bool found = false;
-    for (unsigned i = 0; i < log->count; ++i) {
-        int candidate = newest_first(log, i) / MOVEMENT_DAY;
-        int difference = (candidate - day) * direction;
-        if (difference > 0 && (!found || difference < (*result - day) * direction)) {
-            *result = candidate;
-            found = true;
+        movement_kind_t kind = movement_record_kind(record);
+        unsigned bin = (record.stamp - range.start) / bin_seconds;
+        unsigned count = ++stats.bins[kind][bin];
+        ++stats.total[kind];
+        if (kind == MOVEMENT_FETAL) {
+            if (count > stats.fetal_peak) {
+                stats.fetal_peak = count;
+            }
+        } else if (record.stamp >= last) {
+            previous = last;
+            last = record.stamp;
+        } else if (record.stamp > previous) {
+            previous = record.stamp;
         }
     }
-    return found;
+    stats.has_interval = stats.total[MOVEMENT_CONTRACTION] >= 2;
+    stats.contraction_interval = stats.has_interval ? last - previous : 0;
+    return stats;
 }
 
 bool movement_date_bounds(const movement_log_t *log, int *oldest, int *newest)
@@ -283,9 +266,9 @@ bool movement_date_bounds(const movement_log_t *log, int *oldest, int *newest)
     if (!log->count) {
         return false;
     }
-    *oldest = *newest = newest_first(log, 0) / MOVEMENT_DAY;
+    *oldest = *newest = movement_log_record(log, 0).stamp / MOVEMENT_DAY;
     for (unsigned i = 1; i < log->count; ++i) {
-        int day = newest_first(log, i) / MOVEMENT_DAY;
+        int day = movement_log_record(log, i).stamp / MOVEMENT_DAY;
         if (day < *oldest) {
             *oldest = day;
         }
@@ -296,20 +279,93 @@ bool movement_date_bounds(const movement_log_t *log, int *oldest, int *newest)
     return true;
 }
 
-unsigned movement_history(const movement_log_t *log, int day, unsigned offset,
-                          uint32_t stamps[MOVEMENT_HISTORY_ROWS])
+static bool history_matches(movement_record_t record, uint32_t start, uint32_t end, movement_filter_t filter)
+{
+    return record.stamp >= start && record.stamp < end &&
+           (filter == MOVEMENT_FILTER_ALL || (unsigned)filter == (unsigned)movement_record_kind(record) + 1);
+}
+
+static unsigned history_count(const movement_log_t *log, uint32_t start, uint32_t end, movement_filter_t filter)
 {
     unsigned count = 0;
-    // Reverse insertion order keeps an accidentally mis-set clock from hiding new entries.
-    for (unsigned i = 0; i < log->count && count < MOVEMENT_HISTORY_ROWS; ++i) {
-        uint32_t stamp = newest_first(log, i);
-        if ((int)(stamp / MOVEMENT_DAY) == day) {
-            if (offset) {
-                --offset;
-            } else {
-                stamps[count++] = stamp;
-            }
-        }
+    for (unsigned i = 0; i < log->count; ++i) {
+        count += history_matches(movement_log_record(log, i), start, end, filter);
     }
     return count;
+}
+
+static void insert_history_record(movement_history_t *result, unsigned journal_offsets[MOVEMENT_HISTORY_ROWS],
+                                  movement_record_t record, unsigned journal_offset)
+{
+    unsigned index = result->count;
+    if (index < MOVEMENT_HISTORY_ROWS) {
+        ++result->count;
+    } else {
+        --index;
+        if (record.stamp <= result->records[index].stamp) {
+            return;
+        }
+    }
+    while (index && record.stamp > result->records[index - 1].stamp) {
+        result->records[index] = result->records[index - 1];
+        journal_offsets[index] = journal_offsets[index - 1];
+        --index;
+    }
+    result->records[index] = record;
+    journal_offsets[index] = journal_offset;
+}
+
+static unsigned daily_ordinal(const movement_log_t *log, movement_record_t record, unsigned journal_offset)
+{
+    unsigned number = 1;
+    uint32_t day_start = record.stamp / MOVEMENT_DAY * MOVEMENT_DAY;
+    movement_kind_t kind = movement_record_kind(record);
+    for (unsigned i = 0; i < log->count; ++i) {
+        movement_record_t other = movement_log_record(log, i);
+        if (other.stamp >= day_start && movement_record_kind(other) == kind) {
+            // A larger offset ranks earlier when two records share a timestamp.
+            number += other.stamp < record.stamp || (other.stamp == record.stamp && i > journal_offset);
+        }
+    }
+    return number;
+}
+
+movement_history_t movement_history(const movement_log_t *log, movement_range_t range,
+                                    movement_filter_t filter, unsigned page)
+{
+    movement_history_t result = {.total = history_count(log, range.start, range.end, filter)};
+    if (!result.total) {
+        return result;
+    }
+    unsigned last_page = (result.total - 1) / MOVEMENT_HISTORY_ROWS;
+    result.page = page <= last_page ? page : last_page;
+    unsigned offset = result.page * MOVEMENT_HISTORY_ROWS;
+    uint32_t first = range.start, last = range.end - 1;
+    // Find the timestamp at the desired rank without allocating a copy of the journal.
+    while (offset && first < last) {
+        uint32_t mid = first + (last - first + 1) / 2;
+        if (history_count(log, mid, range.end, filter) > offset) {
+            first = mid;
+        } else {
+            last = mid - 1;
+        }
+    }
+    unsigned skip_ties = offset ? offset - history_count(log, last + 1, range.end, filter) : 0;
+    unsigned journal_offsets[MOVEMENT_HISTORY_ROWS];
+    // When stamps tie, keep reverse insertion order, including across page boundaries.
+    for (unsigned i = 0; i < log->count; ++i) {
+        movement_record_t record = movement_log_record(log, i);
+        if (!history_matches(record, range.start, last + 1, filter)) {
+            continue;
+        }
+        if (skip_ties && record.stamp == last) {
+            --skip_ties;
+            continue;
+        }
+        insert_history_record(&result, journal_offsets, record, i);
+    }
+    for (unsigned i = 0; i < result.count; ++i) {
+        result.ordinal[i] = daily_ordinal(log, result.records[i], journal_offsets[i]);
+    }
+    return result;
 }
