@@ -12,6 +12,13 @@
 
 ## Unreleased
 
+## v0.1.0-yunji - 2026-12-07
+
+- Released Yunji for FoloToy AI Passport. Press Up on Home to log fetal movement or Down to log a contraction. Holding the corresponding button marks the entry Strong. Home shows counts for today and the past 60 minutes, plus the latest time for each type.
+- Combined fetal movement bars and a contraction line in Today's Statistics and Seven-Day Trend. Record Details can filter by type, shows each entry's daily number for that type, and places the page number at the bottom.
+- Moved clock setup into Settings and saved adjustments as they take effect. Recording protection times each type separately.
+- Retained support for existing fetal movement records and legacy backups. New backups include both record types and their strength marks.
+
 ## v0.5.2-passport-td - 2026-12-07
 
 - Merged the early Fetal Movement Tracker development branch into `main` and built this release from the resulting branch history.
