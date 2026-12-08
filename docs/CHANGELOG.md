@@ -12,6 +12,13 @@
 
 ## Unreleased
 
+## v0.3.0-yunji - 2026-12-09
+
+- Added experimental fetal heartbeat monitoring with a trend chart and signal waveform. Pause or stop monitoring to review suspected movements and confirm before copying them into Record Details.
+- Heartbeat history keeps its original values and timestamps when a copy is edited or deleted. Clearing monitoring retains manual entries and confirmed copies.
+- Edit a record's time to the second or delete an individual entry on the device or phone. The all-day chart shows hourly reference values from recorded days and refreshes across hours and midnight.
+- Full backups preserve both histories and confirmation states. Importing overlapping backups preserves prior confirmations and avoids creating another copy on review. Interrupted imports complete or roll back at startup. Older Yunji backups and TD backups can be imported, and monitoring can be exported in a format compatible with TD v0.8.0.
+
 ## v0.2.0-yunji - 2026-12-08
 
 - Added Data Management to the device menu. On the phone page, browse fetal movements and contractions together and filter by date or type. Each entry shows its number for that day and type, and its Strong mark when present.
