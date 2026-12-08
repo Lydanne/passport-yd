@@ -12,6 +12,13 @@
 
 ## Unreleased
 
+## v0.4.0-yunji - 2026-12-09
+
+- Home shows yesterday's counts and the latest entry to the second. The full-day chart shows the peak hour, first and last times, and the daily reference progress. Seven-Day Trend adds averages and opens a daily chart with shortcuts to adjacent days that have entries.
+- Preview theme and brightness changes and choose Save Settings to apply the draft. Leaving Settings without saving discards it.
+- The phone page loads records one page at a time, retains filters when refreshing, and clears old rows if a new request fails. An accepted import or record edit finishes saving when you leave data management on the device.
+- Import Fetal Movement Tracker backups, including separate monitoring data and confirmed copies. Export to newer Fetal Movement Tracker releases that support split backups. The full Yunji backup retains contractions and Strong marks. Larger files can use the staging partition when available.
+
 ## v0.3.0-yunji - 2026-12-09
 
 - Added experimental fetal heartbeat monitoring with a trend chart and signal waveform. Pause or stop monitoring to review suspected movements and confirm before copying them into Record Details.
