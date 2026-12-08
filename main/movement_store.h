@@ -12,7 +12,15 @@ esp_err_t movement_store_get_settings(movement_settings_t *settings);
 esp_err_t movement_store_set_settings(movement_settings_t settings);
 esp_err_t movement_store_append(movement_log_t *log, movement_record_t record);
 esp_err_t movement_store_undo(movement_log_t *log);
+esp_err_t movement_store_update_time(movement_log_t *log, uint32_t sequence, uint32_t stamp);
+esp_err_t movement_store_delete(movement_log_t *log, uint32_t sequence);
 // Erase all records and keep clock and settings. Startup resumes an interrupted clear.
 esp_err_t movement_store_clear(movement_log_t *log);
+// Finish separating the old mixed journal after monitoring records are durable.
+esp_err_t movement_store_keep_details(movement_log_t *log);
+esp_err_t movement_store_read_early_monitor(movement_record_t records[MOVEMENT_LEGACY_HEART_CAPACITY], unsigned *count);
+esp_err_t movement_store_remove_early_monitor(void);
 // Atomically append a validated batch that fits without overwriting existing entries.
 esp_err_t movement_store_import(movement_log_t *log, const movement_record_t *records, unsigned count);
+// Remove only the appended tail of an uncommitted two-journal import.
+esp_err_t movement_store_rollback_append(movement_log_t *log, uint32_t before, unsigned count);

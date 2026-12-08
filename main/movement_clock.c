@@ -45,6 +45,9 @@ void movement_clock_arrow(movement_clock_editor_t *editor, bool up, bool held)
         enum { field_count = MOVEMENT_CONFIRM_TIME + 1 };
         unsigned step = up ? field_count - 1 : 1;
         editor->field = (editor->field + step) % field_count;
+        if (!editor->show_seconds && editor->field == MOVEMENT_SECONDS) {
+            editor->field = up ? MOVEMENT_MINUTES : MOVEMENT_CONFIRM_TIME;
+        }
         return;
     }
 

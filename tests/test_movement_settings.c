@@ -125,8 +125,34 @@ static void test_references(void)
     assert(settings.hourly_reference == 11);
 }
 
+static void test_heart_settings(void)
+{
+    movement_settings_t settings = MOVEMENT_SETTINGS_DEFAULT;
+    movement_settings_editor_t editor = {.field = MOVEMENT_SETTING_HEART_ANALYSIS_RATE};
+    assert(movement_settings_confirm(&editor) == MOVEMENT_SETTINGS_STAY && editor.editing);
+    assert(movement_settings_arrow(&editor, &settings, true, true) && settings.heart_analysis_rate == 3);
+    assert(movement_settings_confirm(&editor) == MOVEMENT_SETTINGS_STAY && !editor.editing);
+    movement_settings_arrow(&editor, &settings, false, false);
+    assert(movement_settings_confirm(&editor) == MOVEMENT_SETTINGS_STAY && editor.editing);
+    assert(movement_settings_arrow(&editor, &settings, true, false));
+    assert(settings.heart_movement_min_bpm == MOVEMENT_HEART_MIN_BPM);
+    assert(movement_settings_arrow(&editor, &settings, false, false) && !settings.heart_movement_min_bpm);
+    movement_settings_confirm(&editor);
+    movement_settings_arrow(&editor, &settings, false, false);
+    assert(movement_settings_confirm(&editor) == MOVEMENT_SETTINGS_STAY && editor.editing);
+    assert(movement_settings_arrow(&editor, &settings, true, true) && settings.heart_min_coverage_seconds == 20);
+    movement_settings_confirm(&editor);
+    movement_settings_arrow(&editor, &settings, false, false);
+    assert(movement_settings_confirm(&editor) == MOVEMENT_SETTINGS_SAVE_HEART && !editor.editing);
+    movement_settings_arrow(&editor, &settings, false, false);
+    assert(movement_settings_confirm(&editor) == MOVEMENT_SETTINGS_OPEN_CLEAR && !editor.editing);
+    movement_settings_arrow(&editor, &settings, false, false);
+    assert(editor.field == MOVEMENT_SETTING_HEART_ANALYSIS_RATE);
+}
+
 int main(void)
 {
+    test_heart_settings();
     test_selection();
     test_live_edit();
     test_values_and_actions();

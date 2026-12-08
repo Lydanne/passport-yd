@@ -80,6 +80,13 @@ run_static_checks() {
         -o "${test_dir}/test_movement_log"
     "${test_dir}/test_movement_log"
     "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
+        tests/test_movement_heart.c main/movement_heart.c -lm -o "${test_dir}/test_movement_heart"
+    "${test_dir}/test_movement_heart"
+    "${CC:-cc}" -O2 -std=c11 -Wall -Wextra -Werror \
+        -Itests/movement_sound_stubs -Icomponents/bsp/include -Itests/demo_stubs -Imain \
+        tests/test_movement_sound.c main/movement_heart.c -lm -o "${test_dir}/test_movement_sound"
+    "${test_dir}/test_movement_sound"
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
         tests/test_movement_clock.c main/movement_clock.c main/movement_log.c \
         -o "${test_dir}/test_movement_clock"
     "${test_dir}/test_movement_clock"
@@ -100,7 +107,8 @@ run_static_checks() {
         -o "${test_dir}/test_movement_backup"
     "${test_dir}/test_movement_backup"
     "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain -Itests/movement_stubs -Itests/bsp_stubs \
-        tests/test_movement_store.c main/movement_store.c main/movement_log.c \
+        tests/test_movement_store.c main/movement_store.c main/movement_monitor_store.c \
+        main/movement_backup.c main/movement_log.c \
         -o "${test_dir}/test_movement_store"
     "${test_dir}/test_movement_store"
     python3 tools/build_movement_fonts.py --check

@@ -20,6 +20,10 @@ esp_err_t bsp_audio_init(void);
 // 调用方须串行化格式/休眠/唤醒操作，且切换前停止所有 PCM 读写。
 esp_err_t bsp_audio_set_format(uint32_t hz, uint8_t bits, uint8_t ch);
 
+// 设置 ADC 收音增益，范围 0..42 dB，步长 6 dB。codec 必须已打开。
+// 在音频任务中与 PCM 读写、格式和休眠操作串行调用；重新打开后恢复默认 30 dB。
+esp_err_t bsp_audio_set_input_gain(unsigned db);
+
 // 进入低功耗前强制执行 ES8311 完整 suspend 寄存器序列，回读关键寄存器
 // （REG0E 只比较 bit6:0，其余寄存器比较全部位），
 // 失败时重试一次，并显式停止 I2S TX/RX。该路径不依赖 codec-dev 是否打开过，
@@ -41,6 +45,9 @@ esp_err_t bsp_audio_wake(void);
 // 播放 / 录音。bytes 为字节数(16bit 单声道时 = 采样数 x 2)。
 esp_err_t bsp_audio_write(const void *pcm, size_t bytes);
 esp_err_t bsp_audio_read(void *pcm, size_t bytes);
+
+// 返回本次开机以来 RX 队列溢出次数。连续录音可据此识别音频断点。
+uint32_t bsp_audio_rx_overruns(void);
 
 // 输出音量 0..100(%)。
 void bsp_audio_set_volume(uint8_t percent);

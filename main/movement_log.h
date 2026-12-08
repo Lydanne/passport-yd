@@ -15,6 +15,7 @@ enum {
     MOVEMENT_CAPACITY = 4096,
     MOVEMENT_HISTORY_ROWS = 5,
     MOVEMENT_RECENT_BINS = 6,
+    MOVEMENT_REFERENCE_LOOKBACK_DAYS = 14,
 };
 
 typedef struct {
@@ -23,7 +24,7 @@ typedef struct {
 
 typedef enum {
     MOVEMENT_YEAR, MOVEMENT_MONTH, MOVEMENT_DATE, MOVEMENT_HOURS,
-    MOVEMENT_MINUTES, MOVEMENT_CONFIRM_TIME,
+    MOVEMENT_MINUTES, MOVEMENT_SECONDS, MOVEMENT_CONFIRM_TIME,
 } movement_date_field_t;
 
 // Civil seconds since 2020-01-01 in the device's manually set local time.
@@ -36,19 +37,61 @@ typedef enum {
     MOVEMENT_FETAL, MOVEMENT_CONTRACTION, MOVEMENT_KIND_COUNT,
 } movement_kind_t;
 
-enum { MOVEMENT_KIND_BIT = 1, MOVEMENT_RECORD_STRONG = 2, MOVEMENT_RECORD_FLAGS = 3 };
+enum {
+    MOVEMENT_KIND_BIT = 1,
+    MOVEMENT_RECORD_STRONG = 2,
+    MOVEMENT_RECORD_FLAGS = 3,
+    MOVEMENT_RECORD_HEART_SHIFT = 2,
+    MOVEMENT_RECORD_HEART_DATA_MASK = 0x7ff,
+    MOVEMENT_RECORD_DETAIL_ONLY = 1 << 8,
+    MOVEMENT_RECORD_NO_SIGNAL_DATA = UINT8_MAX,
+};
 
 // Keep 4,096 records and the in-place backup decoder economical on a board without PSRAM.
 typedef struct __attribute__((packed)) {
     uint32_t stamp;
-    uint8_t flags;
+    // Low two bits are manual record flags. The next eleven store a heart record.
+    uint16_t flags;
 } movement_record_t;
+
+typedef enum {
+    MOVEMENT_HEART_QUALITY_UNSPECIFIED, MOVEMENT_HEART_QUALITY_MEASURED,
+    MOVEMENT_HEART_QUALITY_INFERRED, MOVEMENT_HEART_QUALITY_MISSING, MOVEMENT_HEART_QUALITY_ESTIMATED,
+} movement_heart_quality_t;
+
+typedef struct {
+    uint8_t automatic_bpm;
+    bool suspected_movement, movement_saved, detail_only;
+    movement_heart_quality_t heart_quality;
+} movement_heart_record_t;
 
 static inline movement_kind_t movement_record_kind(movement_record_t record)
 {
     return (movement_kind_t)(record.flags & MOVEMENT_KIND_BIT);
 }
 
+static inline uint16_t movement_record_automatic_data(movement_record_t record)
+{
+    return record.flags >> MOVEMENT_RECORD_HEART_SHIFT;
+}
+
+static inline movement_record_t movement_record_from_data(uint32_t stamp, uint16_t data)
+{
+    return (movement_record_t){
+        .stamp = stamp,
+        .flags = data <= MOVEMENT_RECORD_HEART_DATA_MASK ? data << MOVEMENT_RECORD_HEART_SHIFT : UINT16_MAX,
+    };
+}
+
+static inline bool movement_record_is_heart(movement_record_t record)
+{
+    return movement_record_automatic_data(record) != 0;
+}
+
+movement_heart_record_t movement_record_heart(movement_record_t record);
+movement_record_t movement_record_with_heart(uint32_t stamp, movement_heart_record_t heart);
+movement_record_t movement_record_as_detail(movement_record_t record);
+bool movement_record_visible_in_details(movement_record_t record);
 bool movement_record_valid(movement_record_t record);
 
 typedef struct {
@@ -71,6 +114,9 @@ bool movement_log_append(movement_log_t *log, movement_record_t record);
 bool movement_log_undo(movement_log_t *log);
 // The caller supplies an offset smaller than log->count, newest entry first.
 movement_record_t movement_log_record(const movement_log_t *log, unsigned offset);
+bool movement_log_contains(const movement_log_t *log, uint32_t sequence);
+// Most recent entry visible in the general record details.
+bool movement_log_latest_entry(const movement_log_t *log, movement_record_t *record, uint32_t *sequence);
 // Seconds left in the guard window after a recording in this boot.
 unsigned movement_record_wait_elapsed(int64_t elapsed_us);
 // Seconds left before another entry is allowed based on the stored local times.
@@ -94,12 +140,17 @@ typedef struct {
     bool has_interval;
 } movement_stats_t;
 
+typedef struct {
+    uint16_t mean_tenths[MOVEMENT_HOURS_PER_DAY];
+} movement_hour_reference_t;
+
 typedef enum {
     MOVEMENT_FILTER_ALL, MOVEMENT_FILTER_FETAL, MOVEMENT_FILTER_CONTRACTION, MOVEMENT_FILTER_COUNT,
 } movement_filter_t;
 
 typedef struct {
     movement_record_t records[MOVEMENT_HISTORY_ROWS];
+    uint32_t sequences[MOVEMENT_HISTORY_ROWS];
     unsigned ordinal[MOVEMENT_HISTORY_ROWS]; // One-based within the record's day and type.
     unsigned page, total, count;
 } movement_history_t;
@@ -108,6 +159,9 @@ movement_range_t movement_day_range(int day);
 movement_range_t movement_recent_range(uint32_t now);
 movement_home_stats_t movement_home_stats(const movement_log_t *log, uint32_t now);
 movement_stats_t movement_range_stats(const movement_log_t *log, movement_range_t range, unsigned bin_seconds);
+movement_hour_reference_t movement_today_hour_reference(const movement_log_t *log, uint32_t now);
 bool movement_date_bounds(const movement_log_t *log, int *oldest, int *newest);
 movement_history_t movement_history(const movement_log_t *log, movement_range_t range,
                                     movement_filter_t filter, unsigned page);
+unsigned movement_heart_history(const movement_log_t *log, bool pending_only, unsigned offset,
+                                movement_record_t *entries, unsigned limit, unsigned *total);

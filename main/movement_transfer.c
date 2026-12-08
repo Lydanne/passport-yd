@@ -32,13 +32,16 @@ extern const char transfer_page[] __asm__("_binary_movement_transfer_html_start"
 static const char use_device_address[] = "请使用设备屏幕上的地址"; // glyph-check: ignore
 static const char closed_transfer[] = "本次传输已结束，请在设备上重新开启热点"; // glyph-check: ignore
 static const char out_of_memory[] = "设备内存不足，请稍后重试"; // glyph-check: ignore
-static const char export_failed[] = "无法生成备份"; // glyph-check: ignore
 static const char use_device_page[] = "请从设备网页发起操作"; // glyph-check: ignore
 static const char invalid_size[] = "备份文件大小不正确"; // glyph-check: ignore
 static const char incomplete_file[] = "文件未收完整，请重试"; // glyph-check: ignore
 static const char invalid_file[] = "备份格式有误或文件已损坏"; // glyph-check: ignore
 static const char import_pending[] = "请先完成当前导入"; // glyph-check: ignore
+static const char storage_failed[] = "设备存储异常，请重启设备后再试"; // glyph-check: ignore
 static const char invalid_import_action[] = "导入请求无效，请刷新页面"; // glyph-check: ignore
+static const char record_pending[] = "正在更新记录，请稍后重试"; // glyph-check: ignore
+static const char stale_record[] = "记录已变化，请刷新后重试"; // glyph-check: ignore
+static const char invalid_record[] = "记录操作无效"; // glyph-check: ignore
 static const char invalid_clock[] = "手机时间无效，请检查日期和时间"; // glyph-check: ignore
 static const char clock_received[] = "已发送手机时间，请查看设备屏幕"; // glyph-check: ignore
 
@@ -48,16 +51,21 @@ static int s_dns_socket = -1;
 static uint32_t s_portal_address;
 static bool s_network_initialized, s_event_loop_ready, s_wifi_initialized, s_wifi_running;
 static atomic_bool s_accepting, s_needs_clock, s_clock_pending;
+static atomic_bool s_storage_failed;
 static atomic_int s_event;
 static atomic_int s_import_status;
 static atomic_uint s_import_count;
 // The HTTP task issues a ticket for each staged file to reject a stale confirmation.
 static uint32_t s_import_ticket;
-static const movement_log_t *s_log;
+static const movement_log_t *s_log, *s_monitor;
+enum { RECORD_IDLE, RECORD_WORKING, RECORD_SAVED, RECORD_FAILED };
+static atomic_int s_record_status;
+static atomic_uint s_record_revision;
+static uint32_t s_record_ticket;
+static movement_record_change_t s_record_change;
 static int64_t s_clock_deadline, s_clock_finished_at;
 // Ownership passes to the app with MOVEMENT_TRANSFER_UPLOADED.
-static movement_record_t *s_upload;
-static unsigned s_upload_count;
+static movement_backup_bundle_t s_upload;
 // The HTTP task publishes this once per session using s_clock_pending.
 static movement_clock_sample_t s_phone_clock;
 
@@ -122,9 +130,22 @@ static bool receive_body(httpd_req_t *request, char *data, size_t size)
     return true;
 }
 
+static bool check_storage(httpd_req_t *request)
+{
+    if (atomic_load(&s_storage_failed)) {
+        reply_error(request, "503 Service Unavailable", storage_failed);
+        return false;
+    }
+    return true;
+}
+
 static bool check_file_request(httpd_req_t *request)
 {
     if (!check_request(request)) {
+        return false;
+    }
+    if (atomic_load(&s_record_status) == RECORD_WORKING) {
+        reply_error(request, "409 Conflict", record_pending);
         return false;
     }
     // Hold new file operations until the app releases the staged upload.
@@ -134,7 +155,8 @@ static bool check_file_request(httpd_req_t *request)
         reply_error(request, "409 Conflict", import_pending);
         return false;
     }
-    return true;
+    // The app latches a storage failure before publishing the operation result.
+    return check_storage(request);
 }
 
 static esp_err_t redirect_to_portal(httpd_req_t *request)
@@ -191,20 +213,35 @@ static esp_err_t serve_records(httpd_req_t *request)
         return reply_error(request, "409 Conflict", import_pending);
     }
 
+    if (atomic_load(&s_record_status) == RECORD_WORKING) {
+        return reply_error(request, "409 Conflict", record_pending);
+    }
+    if (!check_storage(request)) {
+        return ESP_FAIL;
+    }
+    char revision[sizeof("4294967295")];
+    snprintf(revision, sizeof(revision), "%u", atomic_load(&s_record_revision));
+    httpd_resp_set_hdr(request, "X-Passport-Revision", revision);
     httpd_resp_set_type(request, "application/json");
     char chunk[512] = "[";
     size_t used = 1;
+    bool first = true;
     for (unsigned offset = 0; offset < s_log->count; ++offset) {
-        if (sizeof(chunk) - used < sizeof(",[4294967295,255]")) {
+        movement_record_t record = movement_log_record(s_log, offset);
+        if (!movement_record_visible_in_details(record)) {
+            continue;
+        }
+        if (sizeof(chunk) - used < sizeof(",[4294967295,3,255,4294967295]")) {
             esp_err_t error = httpd_resp_send_chunk(request, chunk, used);
             if (error != ESP_OK) {
                 return error;
             }
             used = 0;
         }
-        movement_record_t record = movement_log_record(s_log, offset);
-        used += snprintf(chunk + used, sizeof(chunk) - used, "%s[%" PRIu32 ",%u]",
-                         offset ? "," : "", record.stamp, (unsigned)record.flags);
+        used += snprintf(chunk + used, sizeof(chunk) - used, "%s[%" PRIu32 ",%u,%u,%" PRIu32 "]",
+                         first ? "" : ",", record.stamp, (unsigned)(record.flags & MOVEMENT_RECORD_FLAGS),
+                         (unsigned)movement_record_heart(record).automatic_bpm, s_log->last_sequence - offset);
+        first = false;
     }
     chunk[used++] = ']';
     esp_err_t error = httpd_resp_send_chunk(request, chunk, used);
@@ -233,24 +270,24 @@ static esp_err_t serve_import_status(httpd_req_t *request)
     return check_request(request) ? send_import_status(request) : ESP_FAIL;
 }
 
+static bool send_backup_chunk(void *context, const uint8_t *data, size_t size)
+{
+    return httpd_resp_send_chunk(context, (const char *)data, size) == ESP_OK;
+}
+
 static esp_err_t export_backup(httpd_req_t *request)
 {
     if (!check_file_request(request)) {
         return ESP_FAIL;
     }
-    size_t size = movement_backup_size(s_log);
-    uint8_t *data = malloc(size);
-    if (!data) {
-        return reply_error(request, "503 Service Unavailable", out_of_memory);
-    }
-    if (!movement_backup_write(s_log, data, size)) {
-        free(data);
-        return reply_error(request, "500 Internal Server Error", export_failed);
-    }
+    bool td = strcmp(request->uri, "/backup/td") == 0;
     httpd_resp_set_type(request, "application/octet-stream");
-    httpd_resp_set_hdr(request, "Content-Disposition", "attachment; filename=passport-yd.tdbak");
-    esp_err_t error = httpd_resp_send(request, (const char *)data, size);
-    free(data);
+    httpd_resp_set_hdr(request, "Content-Disposition", td ?
+        "attachment; filename=passport-td-heart.tdbak" : "attachment; filename=passport-yd.tdbak");
+    if (!movement_backup_stream(s_log, s_monitor, td, send_backup_chunk, request)) {
+        return ESP_FAIL;
+    }
+    esp_err_t error = httpd_resp_send_chunk(request, NULL, 0);
     if (error == ESP_OK) {
         atomic_store(&s_event, MOVEMENT_TRANSFER_EXPORTED);
     }
@@ -266,33 +303,34 @@ static esp_err_t import_backup(httpd_req_t *request)
     if (size < MOVEMENT_BACKUP_HEADER_SIZE || size > MOVEMENT_BACKUP_MAX_SIZE) {
         return reply_error(request, "400 Bad Request", invalid_size);
     }
-    // Legacy uploads can grow during in-place decoding from four bytes per record.
-    size_t capacity = (size - MOVEMENT_BACKUP_HEADER_SIZE) / sizeof(uint32_t);
-    if (capacity > MOVEMENT_CAPACITY) {
-        capacity = MOVEMENT_CAPACITY;
+    uint8_t header[MOVEMENT_BACKUP_HEADER_SIZE];
+    if (!receive_body(request, (char *)header, sizeof(header))) {
+        return reply_error(request, "408 Request Timeout", incomplete_file);
     }
-    size_t decoded_size = capacity * sizeof(movement_record_t);
-    uint8_t *data = malloc(size > decoded_size ? size : decoded_size);
+    size_t capacity = movement_backup_buffer_size(header, size);
+    if (!capacity) {
+        return reply_error(request, "400 Bad Request", invalid_file);
+    }
+    uint8_t *data = malloc(capacity);
     if (!data) {
         return reply_error(request, "503 Service Unavailable", out_of_memory);
     }
-    if (!receive_body(request, (char *)data, size)) {
+    memcpy(data, header, sizeof(header));
+    if (!receive_body(request, (char *)data + sizeof(header), size - sizeof(header))) {
         free(data);
         return reply_error(request, "408 Request Timeout", incomplete_file);
     }
-    unsigned count;
-    movement_record_t *records = (movement_record_t *)data;
-    if (!movement_backup_read(data, size, records, capacity, &count)) {
+    movement_backup_bundle_t upload;
+    if (!movement_backup_read_bundle(data, size, &upload)) {
         free(data);
         return reply_error(request, "400 Bad Request", invalid_file);
     }
     if (!accepting_requests()) {
-        free(data);
+        movement_backup_free_bundle(&upload);
         return reply_error(request, "409 Conflict", closed_transfer);
     }
 
-    s_upload = records;
-    s_upload_count = count;
+    s_upload = upload;
     if (atomic_load(&s_import_status) == MOVEMENT_IMPORT_IDLE) {
         s_import_ticket += esp_random();
     }
@@ -326,10 +364,91 @@ static esp_err_t act_on_import(httpd_req_t *request)
     // Repeated actions on the same ticket just report its current state.
     if (atomic_load(&s_import_status) == MOVEMENT_IMPORT_READY) {
         bool save = action[0] == 's';
+        if (save && !check_storage(request)) {
+            return ESP_FAIL;
+        }
         atomic_store(&s_import_status, save ? MOVEMENT_IMPORT_SAVING : MOVEMENT_IMPORT_CANCELLING);
         atomic_store(&s_event, save ? MOVEMENT_TRANSFER_IMPORT_CONFIRMED : MOVEMENT_TRANSFER_IMPORT_CANCELLED);
     }
     return send_import_status(request);
+}
+
+static bool read_decimal(const char **input, uint32_t *value)
+{
+    const char *cursor = *input;
+    uint64_t number = 0;
+    while (*cursor >= '0' && *cursor <= '9') {
+        number = number * 10 + (unsigned)(*cursor - '0');
+        if (number > UINT32_MAX) {
+            return false;
+        }
+        ++cursor;
+    }
+    if (cursor == *input) {
+        return false;
+    }
+    *input = cursor;
+    *value = number;
+    return true;
+}
+
+static esp_err_t send_record_status(httpd_req_t *request)
+{
+    static const char *const states[] = {
+        [RECORD_IDLE] = "idle", [RECORD_WORKING] = "saving", [RECORD_SAVED] = "saved", [RECORD_FAILED] = "failed",
+    };
+    char ticket[sizeof("4294967295")];
+    snprintf(ticket, sizeof(ticket), "%" PRIu32, s_record_ticket);
+    httpd_resp_set_hdr(request, "X-Passport-Record-Ticket", ticket);
+    httpd_resp_set_type(request, "text/plain");
+    return httpd_resp_sendstr(request, states[atomic_load(&s_record_status)]);
+}
+
+static esp_err_t serve_record_status(httpd_req_t *request)
+{
+    if (!check_request(request)) {
+        return ESP_FAIL;
+    }
+    char ticket[sizeof("4294967295")];
+    uint32_t number;
+    const char *cursor = ticket;
+    if (httpd_req_get_hdr_value_str(request, "X-Passport-Record-Ticket", ticket, sizeof(ticket)) != ESP_OK ||
+        !read_decimal(&cursor, &number) || *cursor || number != s_record_ticket ||
+        atomic_load(&s_record_status) == RECORD_IDLE) {
+        return reply_error(request, "409 Conflict", stale_record);
+    }
+    return send_record_status(request);
+}
+
+static esp_err_t change_record(httpd_req_t *request)
+{
+    if (!check_file_request(request)) {
+        return ESP_FAIL;
+    }
+    char body[sizeof("e4294967295,4294967295,4294967295")];
+    size_t size = request->content_len;
+    if (size < 4 || size >= sizeof(body) || !receive_body(request, body, size) || memchr(body, 0, size)) {
+        return reply_error(request, "400 Bad Request", invalid_record);
+    }
+    body[size] = '\0';
+    const char *cursor = body + 1;
+    uint32_t revision;
+    movement_record_change_t change = {.remove = body[0] == 'd'};
+    if ((!change.remove && body[0] != 'e') || !read_decimal(&cursor, &revision) || *cursor++ != ',' ||
+        !read_decimal(&cursor, &change.sequence) ||
+        (!change.remove && (*cursor++ != ',' || !read_decimal(&cursor, &change.stamp) ||
+                            !movement_stamp_valid(change.stamp))) || *cursor) {
+        return reply_error(request, "400 Bad Request", invalid_record);
+    }
+    if (!accepting_requests() || revision != atomic_load(&s_record_revision) ||
+        !movement_log_contains(s_log, change.sequence)) {
+        return reply_error(request, "409 Conflict", stale_record);
+    }
+    s_record_change = change;
+    ++s_record_ticket;
+    atomic_store(&s_record_status, RECORD_WORKING);
+    atomic_store(&s_event, MOVEMENT_TRANSFER_RECORD_CHANGE);
+    return send_record_status(request);
 }
 
 static esp_err_t receive_clock(httpd_req_t *request)
@@ -370,7 +489,10 @@ static esp_err_t start_server(void)
         {.uri = "/clock", .method = HTTP_POST, .handler = receive_clock},
         // Register data routes only when management was opened on the device.
         {.uri = "/records", .method = HTTP_GET, .handler = serve_records},
+        {.uri = "/record", .method = HTTP_GET, .handler = serve_record_status},
+        {.uri = "/record", .method = HTTP_POST, .handler = change_record},
         {.uri = "/backup", .method = HTTP_GET, .handler = export_backup},
+        {.uri = "/backup/td", .method = HTTP_GET, .handler = export_backup},
         {.uri = "/restore", .method = HTTP_POST, .handler = import_backup},
         {.uri = "/restore", .method = HTTP_GET, .handler = serve_import_status},
         {.uri = "/restore/action", .method = HTTP_POST, .handler = act_on_import},
@@ -480,10 +602,10 @@ static esp_err_t prepare_network(void)
     return error == ESP_OK ? esp_wifi_set_default_wifi_ap_handlers() : error;
 }
 
-esp_err_t movement_transfer_start(const movement_log_t *log, bool needs_clock,
+esp_err_t movement_transfer_start(const movement_log_t *log, const movement_log_t *monitor, bool needs_clock,
                                   char ssid[MOVEMENT_TRANSFER_SSID_SIZE])
 {
-    if (s_server || s_ap || s_wifi_initialized || s_upload || s_dns_socket >= 0) {
+    if (s_server || s_ap || s_wifi_initialized || s_upload.details || s_dns_socket >= 0) {
         return ESP_ERR_INVALID_STATE;
     }
     uint8_t mac[6];
@@ -524,6 +646,10 @@ esp_err_t movement_transfer_start(const movement_log_t *log, bool needs_clock,
     }
 
     s_log = log;
+    s_monitor = monitor;
+    atomic_store(&s_record_revision, esp_random());
+    s_record_ticket = esp_random();
+    atomic_store(&s_record_status, RECORD_IDLE);
     s_clock_deadline = esp_timer_get_time() + CLOCK_SESSION_US;
     atomic_store(&s_event, MOVEMENT_TRANSFER_ACTIVE);
     atomic_store(&s_needs_clock, needs_clock);
@@ -573,13 +699,34 @@ bool movement_transfer_take_clock(movement_clock_sample_t *sample)
     return true;
 }
 
-movement_record_t *movement_transfer_take_upload(unsigned *count)
+movement_backup_bundle_t movement_transfer_take_upload(void)
 {
-    movement_record_t *records = s_upload;
-    *count = s_upload_count;
-    s_upload = NULL;
-    s_upload_count = 0;
-    return records;
+    movement_backup_bundle_t upload = s_upload;
+    s_upload = (movement_backup_bundle_t){0};
+    return upload;
+}
+
+movement_record_change_t movement_transfer_record_change(void)
+{
+    return s_record_change;
+}
+
+void movement_transfer_records_changed(void)
+{
+    atomic_fetch_add(&s_record_revision, 1);
+}
+
+void movement_transfer_finish_record_change(bool changed)
+{
+    if (changed) {
+        movement_transfer_records_changed();
+    }
+    atomic_store(&s_record_status, changed ? RECORD_SAVED : RECORD_FAILED);
+}
+
+void movement_transfer_storage_failed(void)
+{
+    atomic_store(&s_storage_failed, true);
 }
 
 void movement_transfer_set_import_status(movement_import_status_t status, unsigned count)
@@ -625,10 +772,8 @@ esp_err_t movement_transfer_stop(void)
         esp_netif_destroy_default_wifi(s_ap);
         s_ap = NULL;
     }
-    free(s_upload);
+    movement_backup_free_bundle(&s_upload);
     atomic_store(&s_clock_pending, false);
-    s_upload = NULL;
-    s_upload_count = 0;
-    s_log = NULL;
+    s_log = s_monitor = NULL;
     return ESP_OK;
 }

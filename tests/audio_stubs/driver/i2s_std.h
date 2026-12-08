@@ -1,7 +1,12 @@
 #pragma once
 #include <stdbool.h>
+#include <stddef.h>
 #include "esp_err.h"
 typedef struct test_channel *i2s_chan_handle_t;
+typedef struct { size_t size; } i2s_event_data_t;
+typedef struct {
+    bool (*on_recv_q_ovf)(i2s_chan_handle_t, i2s_event_data_t *, void *);
+} i2s_event_callbacks_t;
 typedef struct {
     int id, role, dma_desc_num, dma_frame_num;
     bool auto_clear_after_cb, auto_clear_before_cb;
@@ -28,6 +33,7 @@ typedef struct {
 #define I2S_STD_SLOT_BOTH 3
 esp_err_t i2s_new_channel(const i2s_chan_config_t *, i2s_chan_handle_t *, i2s_chan_handle_t *);
 esp_err_t i2s_channel_init_std_mode(i2s_chan_handle_t, const i2s_std_config_t *);
+esp_err_t i2s_channel_register_event_callback(i2s_chan_handle_t, const i2s_event_callbacks_t *, void *);
 esp_err_t i2s_channel_enable(i2s_chan_handle_t);
 esp_err_t i2s_channel_disable(i2s_chan_handle_t);
 esp_err_t i2s_del_channel(i2s_chan_handle_t);

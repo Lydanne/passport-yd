@@ -62,6 +62,8 @@
     }
     .records time, .records small { display: block; }
     .kind { flex: 0 0 auto; padding: .2rem .55rem; border-radius: .4rem; }
+    .record-actions { display: flex; flex-direction: column; gap: .3rem; }
+    .record-actions button { padding: .3rem .45rem; }
     .fetal { color: #842b48; background: #f9e2e9; }
     .contraction { color: #503380; background: #eee7f8; }
     .actions { flex-wrap: wrap; }
@@ -98,6 +100,15 @@
         <button id="clear-date" class="secondary" type="button" hidden>清除日期</button>
         <button id="retry-records" class="secondary" type="button" hidden>重新读取</button>
       </div>
+      <form id="record-editor" hidden>
+        <label for="record-time">记录时间</label>
+        <input id="record-time" type="datetime-local" step="1"
+               min="2020-01-01T00:00:00" max="2099-12-31T23:59:59" required>
+        <div class="actions">
+          <button type="submit">保存时间</button>
+          <button id="discard-record-edit" class="secondary" type="button">取消</button>
+        </div>
+      </form>
       <ol id="records" class="records"></ol>
       <div id="pager" class="pager" hidden>
         <button id="previous" class="secondary" type="button">上一页</button>
@@ -109,6 +120,7 @@
       <section aria-labelledby="export-heading">
         <h2 id="export-heading">导出备份</h2>
         <a class="button" href="/backup" download>下载备份</a>
+        <a class="button secondary" href="/backup/td" download>下载 TD 兼容胎心备份</a>
       </section>
       <section aria-labelledby="import-heading">
         <h2 id="import-heading">导入备份</h2>
@@ -148,6 +160,8 @@
     let records = [];
     let page = 0;
     let recordRequestSequence = 0;
+    let recordChangePending = false;
+    let editingRecord;
     let importStatus = { state: 'idle' };
     let importRequestPending = false;
     let pollTimer;
@@ -170,13 +184,13 @@
       select('show-backup').setAttribute('aria-pressed', String(!showRecords));
     }
 
-    function formatRecords(entries) {
+    function formatRecords(entries, revision) {
       // The device sends newest saved entries first, including tied timestamps.
       const sorted = entries.sort((left, right) => right[0] - left[0]);
       const ordinals = new Map();
       const result = [];
       for (let index = sorted.length - 1; index >= 0; index--) {
-        const [stamp, flags] = sorted[index];
+        const [stamp, flags, bpm, sequence] = sorted[index];
         // The device stores local civil time. Preserve it across phone time zones.
         const timestamp = new Date(epoch + stamp * 1000).toISOString().slice(0, 19);
         const day = timestamp.slice(0, 10);
@@ -184,7 +198,7 @@
         const key = day + '/' + recordKind;
         const ordinal = (ordinals.get(key) || 0) + 1;
         ordinals.set(key, ordinal);
-        result.push({ timestamp, day, recordKind, ordinal, strong: (flags & 2) !== 0 });
+        result.push({ timestamp, day, recordKind, ordinal, bpm, sequence, revision, strong: (flags & 2) !== 0 });
       }
       return result.reverse();
     }
@@ -198,10 +212,33 @@
       time.dateTime = record.timestamp;
       time.textContent = record.timestamp.replace('T', ' ');
       label.className = record.recordKind ? 'kind contraction' : 'kind fetal';
-      label.textContent = record.recordKind ? '宫缩' : '胎动';
-      note.textContent = '第 ' + record.ordinal + ' 次' + (record.strong ? ' · 较强' : '');
+      label.textContent = record.bpm ? '自动' : (record.recordKind ? '宫缩' : '胎动');
+      const annotation = record.bpm ? ' · 自动估计 ' + record.bpm + ' BPM' : (record.strong ? ' · 较强' : '');
+      note.textContent = '第 ' + record.ordinal + ' 次' + annotation;
       details.append(time, note);
-      row.append(details, label);
+      const actions = document.createElement('div');
+      actions.className = 'record-actions';
+      const edit = document.createElement('button');
+      edit.className = 'secondary';
+      edit.textContent = '改时间';
+      edit.disabled = recordChangePending;
+      edit.onclick = () => {
+        editingRecord = record;
+        select('record-time').value = record.timestamp;
+        const editor = select('record-editor');
+        editor.hidden = false;
+        editor.scrollIntoView({ block: 'nearest' });
+        select('record-time').focus();
+      };
+      const remove = document.createElement('button');
+      remove.className = 'secondary';
+      remove.textContent = '删除';
+      remove.disabled = recordChangePending;
+      remove.onclick = () => {
+        if (window.confirm('删除 ' + time.textContent + ' 这条记录？')) changeRecord(record, null);
+      };
+      actions.append(edit, remove);
+      row.append(details, label, actions);
       return row;
     }
 
@@ -233,13 +270,44 @@
         const response = await request('/records');
         const entries = await response.json();
         if (sequence !== recordRequestSequence) return;
-        records = formatRecords(entries);
+        records = formatRecords(entries, response.headers.get('X-Passport-Revision'));
         renderRecords();
       } catch (error) {
         if (sequence !== recordRequestSequence) return;
         recordStatus.textContent = error.message || '读取记录失败';
         retry.hidden = false;
       }
+    }
+
+    function closeRecordEditor() {
+      select('record-editor').hidden = true;
+      editingRecord = undefined;
+    }
+
+    async function changeRecord(record, stamp) {
+      if (recordChangePending) return;
+      const remove = stamp === null;
+      const body = (remove ? 'd' : 'e') + record.revision + ',' + record.sequence + (remove ? '' : ',' + stamp);
+      closeRecordEditor();
+      recordChangePending = true;
+      renderRecords();
+      recordStatus.textContent = '正在保存记录…';
+      let message;
+      try {
+        const response = await request('/record', { method: 'POST', body, headers: transferHeaders });
+        const ticket = response.headers.get('X-Passport-Record-Ticket');
+        let result = await response.text();
+        for (let attempts = 0; result === 'saving' && attempts < 120; attempts++) {
+          await new Promise(resolve => setTimeout(resolve, 250));
+          result = await (await request('/record', { headers: { 'X-Passport-Record-Ticket': ticket } })).text();
+        }
+        message = result === 'saved' ? (remove ? '记录已删除。' : '记录时间已修改。') : '保存未完成，请刷新后核对。';
+      } catch (error) {
+        message = error.message || '无法保存记录。';
+      }
+      recordChangePending = false;
+      await loadRecords();
+      recordStatus.textContent = message;
     }
 
     function changeFilter() {
@@ -271,10 +339,10 @@
       const messages = {
         idle: '',
         checking: '正在检查备份…',
-        ready: '可导入 ' + count + ' 笔新记录。请选择确认或取消。',
+        ready: '可合并 ' + count + ' 笔记录或确认状态。请选择确认或取消。',
         saving: '正在保存记录…',
         cancelling: '正在取消…',
-        saved: '已导入 ' + count + ' 笔。',
+        saved: '已合并 ' + count + ' 笔。',
         no_changes: '没有新的记录。',
         full: '设备存储空间不足。',
         failed: '导入失败，请查看设备。',
@@ -352,6 +420,14 @@
     kind.onchange = date.onchange = changeFilter;
     select('clear-date').onclick = () => { date.value = ''; changeFilter(); };
     select('retry-records').onclick = loadRecords;
+    select('discard-record-edit').onclick = closeRecordEditor;
+    select('record-editor').onsubmit = event => {
+      event.preventDefault();
+      if (!editingRecord) return;
+      const value = select('record-time').value;
+      const stamp = (Date.parse(value + 'Z') - epoch) / 1000;
+      if (Number.isInteger(stamp) && stamp >= 0) changeRecord(editingRecord, stamp);
+    };
     previous.onclick = () => changePage(-1);
     next.onclick = () => changePage(1);
     retryImportStatus.onclick = refreshImport;

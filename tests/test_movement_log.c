@@ -199,6 +199,67 @@ static void test_bad_restore(void)
     assert(!movement_restore_finish(&log, &restore));
 }
 
+static void test_heart_entries_in_details_and_statistics(void)
+{
+    movement_log_t log = {0};
+    assert(movement_log_append(&log, fetal(10)));
+    assert(movement_log_append(&log, (movement_record_t){20, MOVEMENT_CONTRACTION}));
+    movement_heart_record_t heart = {
+        .automatic_bpm = 140, .suspected_movement = true, .heart_quality = MOVEMENT_HEART_QUALITY_INFERRED,
+    };
+    assert(movement_log_append(&log, movement_record_with_heart(30, heart)));
+    heart.movement_saved = true;
+    assert(movement_log_append(&log, movement_record_with_heart(40, heart)));
+    assert(movement_log_append(&log, movement_record_from_data(MOVEMENT_DAY + 60, MOVEMENT_RECORD_NO_SIGNAL_DATA)));
+
+    movement_home_stats_t home = movement_home_stats(&log, 60);
+    assert(home.today[MOVEMENT_FETAL] == 1 && home.today[MOVEMENT_CONTRACTION] == 1);
+    assert(home.latest[MOVEMENT_FETAL].stamp == 10);
+    assert(movement_log_record_wait(&log, 60, MOVEMENT_FETAL) == 10);
+    movement_range_t day = movement_day_range(0);
+    movement_stats_t stats = movement_range_stats(&log, day, MOVEMENT_HOUR);
+    assert(stats.total[MOVEMENT_FETAL] == 1 && stats.total[MOVEMENT_CONTRACTION] == 1);
+    movement_history_t detail = movement_history(&log, day, MOVEMENT_FILTER_FETAL, 0);
+    assert(detail.count == 2 && detail.records[0].stamp == 40 && detail.ordinal[0] == 2);
+    assert(movement_record_heart(detail.records[0]).automatic_bpm == 140);
+    int oldest, newest;
+    assert(movement_date_bounds(&log, &oldest, &newest) && oldest == 0 && newest == 0);
+    uint32_t sequence;
+    assert(movement_log_latest_entry(&log, NULL, &sequence) && sequence == 4);
+    unsigned total;
+    assert(movement_heart_history(&log, false, 0, NULL, 0, &total) == 0 && total == 3);
+    assert(movement_heart_history(&log, true, 0, NULL, 0, &total) == 0 && total == 1);
+}
+
+static void test_hourly_forecast_uses_matching_days(void)
+{
+    movement_log_t log = {0};
+    const uint32_t midnight = 20 * MOVEMENT_DAY;
+    const uint32_t hour_one = midnight + MOVEMENT_HOUR;
+    const uint32_t hour_four = midnight + 4 * MOVEMENT_HOUR;
+    assert(movement_today_hour_reference(&log, midnight).mean_tenths[4] == 0);
+    for (unsigned i = 0; i < 2; ++i) {
+        assert(movement_log_append(&log, fetal(hour_four - MOVEMENT_DAY + i)));
+    }
+    assert(movement_today_hour_reference(&log, midnight).mean_tenths[4] == 20);
+    assert(movement_log_append(&log, fetal(hour_four - 2 * MOVEMENT_DAY)));
+    assert(movement_log_append(&log, fetal(hour_one - MOVEMENT_DAY)));
+    assert(movement_log_append(&log, (movement_record_t){hour_four - 3 * MOVEMENT_DAY, MOVEMENT_CONTRACTION}));
+    assert(movement_log_append(&log, movement_record_with_heart(hour_four - 3 * MOVEMENT_DAY,
+        (movement_heart_record_t){.automatic_bpm = 154, .suspected_movement = true, .movement_saved = true})));
+    movement_hour_reference_t early = movement_today_hour_reference(&log, midnight);
+    assert(early.mean_tenths[1] == 10 && early.mean_tenths[4] == 15 && !early.mean_tenths[3]);
+    movement_hour_reference_t late = movement_today_hour_reference(&log, midnight + 3 * MOVEMENT_HOUR);
+    assert(!late.mean_tenths[1] && late.mean_tenths[4] == 15);
+
+    for (unsigned i = 0; i < 4; ++i) {
+        assert(movement_log_append(&log, fetal(hour_four + i)));
+    }
+    assert(movement_today_hour_reference(&log, midnight + MOVEMENT_DAY - 1).mean_tenths[4] == 0);
+    movement_hour_reference_t next_day = movement_today_hour_reference(&log, midnight + MOVEMENT_DAY);
+    assert(next_day.mean_tenths[1] == 10 && next_day.mean_tenths[4] == 23);
+}
+
 int main(void)
 {
     test_calendar();
@@ -207,6 +268,8 @@ int main(void)
     test_record_guard_window();
     test_capacity_and_restart();
     test_bad_restore();
+    test_heart_entries_in_details_and_statistics();
+    test_hourly_forecast_uses_matching_days();
     puts("Movement log tests: PASS");
     return 0;
 }

@@ -9,6 +9,7 @@
 #include "es8311_codec.h"
 #include "driver/gpio.h"
 #include "driver/i2s_std.h"
+#include "esp_attr.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -31,6 +32,7 @@ static esp_err_t s_sleep_result;
 static bool     s_codec_release_failed;
 static uint8_t  s_volume;
 static int      s_io_error;
+static volatile uint32_t s_rx_overruns;
 
 // esp_codec_dev 1.6.2 discards some control/data interface errors. Remember the
 // first one at the public interface boundary; never inspect its private state.
@@ -299,6 +301,14 @@ static void audio_cleanup(void) {
     s_ch = 0;
 }
 
+static bool IRAM_ATTR audio_rx_overflow(i2s_chan_handle_t channel, i2s_event_data_t *event, void *context) {
+    (void)channel;
+    (void)event;
+    (void)context;
+    ++s_rx_overruns; // Only the RX interrupt writes this counter.
+    return false;
+}
+
 static esp_err_t i2s_full_duplex_init(void) {
     i2s_chan_config_t chan = {
         .id = BSP_I2S_PORT,
@@ -343,6 +353,12 @@ static esp_err_t i2s_full_duplex_init(void) {
     }
     if ((e = i2s_channel_init_std_mode(s_rx, &std)) != ESP_OK) {
         ESP_LOGE(TAG, "i2s rx 初始化失败: %s", esp_err_to_name(e)); return e;
+    }
+    const i2s_event_callbacks_t callbacks = {.on_recv_q_ovf = audio_rx_overflow};
+    e = i2s_channel_register_event_callback(s_rx, &callbacks, NULL);
+    if (e != ESP_OK) {
+        ESP_LOGE(TAG, "i2s rx 注册回调失败: %s", esp_err_to_name(e));
+        return e;
     }
     // esp_codec_dev_open 内部重配前会先 i2s_channel_disable,而 disable 要求通道处于
     // RUNNING;刚 init 的通道是 READY,会打一条 "channel has not been enabled yet" 错误日志。
@@ -463,7 +479,7 @@ esp_err_t bsp_audio_set_format(uint32_t hz, uint8_t bits, uint8_t ch) {
 
     // ⚠ open 之后【不要】手动覆写 ES8311 的时钟分频寄存器(REG01~06):
     //   驱动已按采样率与 MCLK 精确算好,覆写会导致 ADC/DAC 时序错乱、录音回放全是杂音。
-    //   这里只设麦克风模拟 PGA 增益。
+    // 模拟 PGA 已由驱动设到 30 dB，这里设置的是 ADC 增益。
     r = esp_codec_dev_set_in_gain(s_dev, 30.0f);
     if (r == ESP_CODEC_DEV_OK) r = esp_codec_dev_set_out_vol(s_dev, s_volume);
     if (r != ESP_CODEC_DEV_OK || s_io_error != ESP_CODEC_DEV_OK) {
@@ -482,6 +498,14 @@ fail:
     (void)es8311_force_sleep();
     (void)audio_disable_i2s_channels();
     return e == ESP_OK ? ESP_FAIL : e;
+}
+
+esp_err_t bsp_audio_set_input_gain(unsigned db) {
+    if (db > 42 || db % 6 != 0) return ESP_ERR_INVALID_ARG;
+    if (!s_dev || !s_opened || s_sleeping) return ESP_ERR_INVALID_STATE;
+    s_io_error = ESP_CODEC_DEV_OK;
+    int r = esp_codec_dev_set_in_gain(s_dev, (float)db);
+    return r == ESP_CODEC_DEV_OK && s_io_error == ESP_CODEC_DEV_OK ? ESP_OK : ESP_FAIL;
 }
 
 esp_err_t bsp_audio_sleep(void) {
@@ -562,6 +586,10 @@ esp_err_t bsp_audio_write(const void *pcm, size_t bytes) {
 esp_err_t bsp_audio_read(void *pcm, size_t bytes) {
     if (!s_dev || !s_opened || s_sleeping) return ESP_ERR_INVALID_STATE;
     return esp_codec_dev_read(s_dev, pcm, bytes) == 0 ? ESP_OK : ESP_FAIL;
+}
+
+uint32_t bsp_audio_rx_overruns(void) {
+    return s_rx_overruns;
 }
 
 void bsp_audio_set_volume(uint8_t percent) {

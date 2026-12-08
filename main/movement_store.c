@@ -1,6 +1,9 @@
 #include "movement_store.h"
 
+#include <inttypes.h>
+#include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "freertos/FreeRTOS.h"
@@ -12,13 +15,21 @@
 #define STORE_NAMESPACE "journal_v1"
 #define IMPORT_KEY "pending_import"
 #define CLEAR_KEY "pending_clear"
+#define REWRITE_KEY "pending_rewrite"
+#define SAVE_MOVEMENT_KEY "save_movement"
+#define TD_PACK_KEY "td_packed"
+#define EARLY_MONITOR_KEY "heart_v1"
 #define LEGACY_SETTINGS_KEY "settings"
-#define SETTINGS_KEY "settings_v3"
+#define SETTINGS_V3_KEY "settings_v3"
+#define SETTINGS_V4_KEY "settings_v4"
+#define SETTINGS_V5_KEY "settings_v5"
+#define SETTINGS_KEY "settings_v6"
 
 enum { SETTINGS_VERSION_LEGACY = 1, SETTINGS_VERSION_WITH_GUARD = 2, SETTINGS_GUARD_DISABLED = 0x80 };
 enum { SLOT_MASK = MOVEMENT_CAPACITY - 1, RECORD_TAG = 0x800 };
 
 _Static_assert(MOVEMENT_CAPACITY == 4096, "NVS slot keys and tags use twelve bits");
+_Static_assert((unsigned)MOVEMENT_RECORD_HEART_DATA_MASK < RECORD_TAG, "Heart data must fit below the manual tag");
 
 typedef struct {
     uint16_t hourly_reference;
@@ -27,9 +38,19 @@ typedef struct {
     uint8_t volume;
     uint8_t brightness;
     uint8_t flags;
+} stored_settings_v3_t;
+
+typedef struct {
+    stored_settings_v3_t base;
+    uint8_t heart_movement_min_bpm;
+    uint8_t heart_analysis_rate;
+    uint8_t heart_min_coverage_seconds;
+    uint8_t reserved;
 } stored_settings_t;
 
-_Static_assert(sizeof(stored_settings_t) == 8, "Settings storage layout must be stable");
+enum { SETTINGS_V5_SIZE = offsetof(stored_settings_t, heart_min_coverage_seconds) };
+_Static_assert(sizeof(stored_settings_v3_t) == 8 && SETTINGS_V5_SIZE == 10 && sizeof(stored_settings_t) == 12,
+               "Settings storage layouts must be stable");
 
 typedef struct {
     uint32_t before;
@@ -41,7 +62,15 @@ typedef struct {
     uint32_t count;
 } pending_clear_t;
 
+typedef struct {
+    uint32_t first;
+    uint32_t before_count;
+    uint32_t count;
+    movement_record_t records[]; // Replacement tail in oldest-first order.
+} pending_rewrite_t;
+
 static nvs_handle_t s_store;
+static esp_err_t write_record(uint32_t sequence, movement_record_t record);
 
 static void record_key(char key[5], uint32_t sequence)
 {
@@ -55,12 +84,11 @@ static bool decode_record(const char *key, uint64_t value, uint32_t *sequence, m
         return false;
     }
     // The key already encodes the low twelve sequence bits. Use that redundancy
-    // to tag new records in the same atomic NVS entry. Legacy entries have no tag.
+    // to store flags or heart data in the same atomic entry as the timestamp.
     uint32_t encoded = value >> 32;
     *sequence = (encoded & ~((uint32_t)SLOT_MASK)) | ((slot + 1) & SLOT_MASK);
     uint32_t tag = encoded ^ *sequence;
-    uint8_t flags = tag & MOVEMENT_RECORD_FLAGS;
-    if (!*sequence || (tag && (!flags || tag != (RECORD_TAG | flags)))) {
+    if (!*sequence) {
         return false;
     }
     char canonical[5];
@@ -68,8 +96,16 @@ static bool decode_record(const char *key, uint64_t value, uint32_t *sequence, m
     if (strcmp(key, canonical)) {
         return false;
     }
-    *record = (movement_record_t){.stamp = (uint32_t)value, .flags = flags};
-    return true;
+    if (tag & RECORD_TAG) {
+        uint16_t flags = tag & MOVEMENT_RECORD_FLAGS;
+        if (!flags || tag != (RECORD_TAG | flags)) {
+            return false;
+        }
+        *record = (movement_record_t){.stamp = (uint32_t)value, .flags = flags};
+    } else {
+        *record = movement_record_from_data((uint32_t)value, tag);
+    }
+    return movement_record_valid(*record);
 }
 
 static esp_err_t restore_record(movement_log_t *log, movement_restore_t *restore,
@@ -174,9 +210,507 @@ static esp_err_t recover_clear(movement_log_t *log)
     return finish_clear(&pending);
 }
 
+static size_t rewrite_size(unsigned count)
+{
+    return sizeof(pending_rewrite_t) + count * sizeof(movement_record_t);
+}
+
+static esp_err_t finish_rewrite(const pending_rewrite_t *rewrite)
+{
+    for (unsigned i = 0; i < rewrite->before_count; ++i) {
+        uint32_t sequence = rewrite->first + i;
+        esp_err_t error;
+        if (i < rewrite->count) {
+            error = write_record(sequence, rewrite->records[i]);
+        } else {
+            char key[5];
+            record_key(key, sequence);
+            error = nvs_erase_key(s_store, key);
+            if (error == ESP_ERR_NVS_NOT_FOUND) {
+                error = ESP_OK;
+            }
+        }
+        if (error != ESP_OK) {
+            return error;
+        }
+        if ((i + 1) % 32 == 0) {
+            vTaskDelay(1);
+        }
+    }
+    esp_err_t error = nvs_commit(s_store);
+    return error == ESP_OK ? erase_marker(REWRITE_KEY) : error;
+}
+
+static esp_err_t recover_rewrite(void)
+{
+    size_t size = 0;
+    esp_err_t error = nvs_get_blob(s_store, REWRITE_KEY, NULL, &size);
+    if (error == ESP_ERR_NVS_NOT_FOUND) {
+        return ESP_OK;
+    }
+    if (error != ESP_OK) {
+        return error;
+    }
+    if (size < rewrite_size(0) || size > rewrite_size(MOVEMENT_CAPACITY)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    pending_rewrite_t *rewrite = malloc(size);
+    if (!rewrite) {
+        return ESP_ERR_NO_MEM;
+    }
+    error = nvs_get_blob(s_store, REWRITE_KEY, rewrite, &size);
+    if (error == ESP_OK &&
+        (size < rewrite_size(0) || !rewrite->first || !rewrite->before_count ||
+         rewrite->before_count > MOVEMENT_CAPACITY || rewrite->count > rewrite->before_count ||
+         rewrite->before_count - 1 > UINT32_MAX - rewrite->first || size != rewrite_size(rewrite->count))) {
+        error = ESP_ERR_INVALID_STATE;
+    }
+    for (unsigned i = 0; error == ESP_OK && i < rewrite->count; ++i) {
+        if (!movement_record_valid(rewrite->records[i])) {
+            error = ESP_ERR_INVALID_STATE;
+        }
+    }
+    if (error == ESP_OK) {
+        error = finish_rewrite(rewrite);
+    }
+    free(rewrite);
+    return error;
+}
+
+static esp_err_t rewrite_tail(movement_log_t *log, const pending_rewrite_t *rewrite)
+{
+    // Keep the desired final tail durable before altering any slots. Startup
+    // can replay it even when a reset interrupts a rewrite halfway through.
+    esp_err_t error = nvs_set_blob(s_store, REWRITE_KEY, rewrite, rewrite_size(rewrite->count));
+    if (error == ESP_OK) {
+        error = nvs_commit(s_store);
+    }
+    if (error == ESP_OK) {
+        error = finish_rewrite(rewrite);
+    }
+    if (error == ESP_OK) {
+        for (unsigned i = 0; i < rewrite->before_count; ++i) {
+            movement_record_t record = {0};
+            if (i < rewrite->count) {
+                record = rewrite->records[i];
+                ++record.stamp;
+            }
+            log->slots[movement_slot(rewrite->first + i)] = record;
+        }
+        log->count -= rewrite->before_count - rewrite->count;
+        log->last_sequence = log->count ? rewrite->first - 1 + rewrite->count : 0;
+    }
+    return error;
+}
+
+static esp_err_t finish_save_movement(movement_log_t *log, uint32_t through)
+{
+    if (!through || through > log->last_sequence) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    unsigned first = log->last_sequence - through;
+    for (unsigned i = first; i < log->count; ++i) {
+        movement_record_t record = movement_log_record(log, i);
+        if (!movement_record_is_heart(record)) {
+            continue;
+        }
+        movement_heart_record_t heart = movement_record_heart(record);
+        if (heart.suspected_movement && !heart.movement_saved) {
+            heart.movement_saved = true;
+            record = movement_record_with_heart(record.stamp, heart);
+            uint32_t sequence = log->last_sequence - i;
+            esp_err_t error = write_record(sequence, record);
+            if (error != ESP_OK) {
+                return error;
+            }
+            ++record.stamp;
+            log->slots[movement_slot(sequence)] = record;
+        }
+        if ((i + 1) % 32 == 0) {
+            vTaskDelay(1);
+        }
+    }
+    esp_err_t error = nvs_commit(s_store);
+    return error == ESP_OK ? erase_marker(SAVE_MOVEMENT_KEY) : error;
+}
+
+static esp_err_t recover_save_movement(movement_log_t *log)
+{
+    uint32_t through;
+    esp_err_t error = nvs_get_u32(s_store, SAVE_MOVEMENT_KEY, &through);
+    if (error == ESP_ERR_NVS_NOT_FOUND) {
+        return ESP_OK;
+    }
+    return error == ESP_OK ? finish_save_movement(log, through) : error;
+}
+
+typedef enum {
+    TD_CLEAR_ALL, TD_CLEAR_AUTOMATIC, TD_CLEAR_HEART, TD_DELETE_RECORD, TD_DELETE_RECORD_V1,
+} td_operation_t;
+
+typedef struct {
+    uint32_t first;
+    uint32_t count_or_edge;
+    uint32_t stamps[];
+} td_snapshot_t;
+
+static esp_err_t erase_optional(nvs_handle_t store, const char *key)
+{
+    esp_err_t error = nvs_erase_key(store, key);
+    return error == ESP_ERR_NVS_NOT_FOUND ? ESP_OK : error;
+}
+
+static movement_record_t td_snapshot_record(const td_snapshot_t *snapshot, unsigned kept,
+                                             unsigned index, unsigned automatic_width, bool detail_only)
+{
+    const uint8_t *automatic = (const uint8_t *)(snapshot->stamps + kept);
+    uint16_t data = 0;
+    if (automatic_width) {
+        data = automatic[index * automatic_width];
+        if (automatic_width == sizeof(uint16_t)) {
+            data |= (uint16_t)automatic[index * automatic_width + 1] << 8;
+        }
+        if (data && detail_only) {
+            data |= MOVEMENT_RECORD_DETAIL_ONLY;
+        }
+    }
+    return movement_record_from_data(snapshot->stamps[index], data);
+}
+
+static bool td_snapshot_range(const td_snapshot_t *snapshot, unsigned kept, td_operation_t operation,
+                              uint32_t *erase_first, unsigned *erase_count)
+{
+    uint32_t first = snapshot->first, count = snapshot->count_or_edge;
+    if (!first || !count) {
+        return false;
+    }
+    if (operation == TD_DELETE_RECORD || operation == TD_DELETE_RECORD_V1) {
+        uint32_t edge = count;
+        *erase_first = edge;
+        *erase_count = 1;
+        return (uint64_t)first + kept == edge ||
+               (kept && (uint64_t)edge + 1 == first && kept - 1 <= UINT32_MAX - first);
+    }
+    if (count > MOVEMENT_CAPACITY || kept > count || count - 1 > UINT32_MAX - first ||
+        (operation == TD_CLEAR_AUTOMATIC && kept == count)) {
+        return false;
+    }
+    *erase_count = count - kept;
+    *erase_first = *erase_count ? first + kept : 0;
+    return true;
+}
+
+static esp_err_t recover_td_snapshot(const char *key, td_operation_t operation)
+{
+    size_t size = 0;
+    esp_err_t error = nvs_get_blob(s_store, key, NULL, &size);
+    if (error != ESP_OK) {
+        return error;
+    }
+    unsigned width = operation == TD_DELETE_RECORD ? 2 :
+        (operation == TD_CLEAR_HEART || operation == TD_DELETE_RECORD_V1) ? 1 : 0;
+    unsigned record_size = sizeof(uint32_t) + width;
+    unsigned limit = operation == TD_CLEAR_ALL ? 0 :
+        (operation == TD_DELETE_RECORD || operation == TD_DELETE_RECORD_V1) ? (MOVEMENT_CAPACITY - 1) / 2 :
+        MOVEMENT_CAPACITY;
+    if (size < sizeof(td_snapshot_t) || size > sizeof(td_snapshot_t) + limit * record_size ||
+        (size - sizeof(td_snapshot_t)) % record_size) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    unsigned kept = (size - sizeof(td_snapshot_t)) / record_size;
+    td_snapshot_t *snapshot = malloc(size);
+    if (!snapshot) {
+        return ESP_ERR_NO_MEM;
+    }
+    size_t read_size = size;
+    uint32_t erase_first;
+    unsigned erase_count;
+    error = nvs_get_blob(s_store, key, snapshot, &read_size);
+    if (error == ESP_OK && (read_size != size ||
+        !td_snapshot_range(snapshot, kept, operation, &erase_first, &erase_count))) {
+        error = ESP_ERR_INVALID_STATE;
+    }
+    for (unsigned i = 0; error == ESP_OK && i < kept; ++i) {
+        movement_record_t record = td_snapshot_record(snapshot, kept, i, width, operation == TD_CLEAR_HEART);
+        if (!movement_record_valid(record)) {
+            error = ESP_ERR_INVALID_STATE;
+        }
+    }
+    for (unsigned i = 0; error == ESP_OK && i < kept; ++i) {
+        uint32_t sequence = snapshot->first + i;
+        movement_record_t record = td_snapshot_record(snapshot, kept, i, width, operation == TD_CLEAR_HEART);
+        if (!movement_record_is_heart(record)) {
+            // A manual timestamp must not inherit the destination's old BPM.
+            char automatic[10];
+            snprintf(automatic, sizeof(automatic), "a%08" PRIx32, sequence);
+            error = erase_optional(s_store, automatic);
+        }
+        if (error == ESP_OK) {
+            error = write_record(sequence, record);
+        }
+        if ((i + 1) % 32 == 0) {
+            vTaskDelay(1);
+        }
+    }
+    for (unsigned i = 0; error == ESP_OK && i < erase_count; ++i) {
+        char slot[5];
+        record_key(slot, erase_first + i);
+        error = erase_optional(s_store, slot);
+        if ((i + 1) % 32 == 0) {
+            vTaskDelay(1);
+        }
+    }
+    if (error == ESP_OK && operation != TD_DELETE_RECORD && operation != TD_DELETE_RECORD_V1) {
+        error = erase_optional(s_store, EARLY_MONITOR_KEY);
+    }
+    if (error == ESP_OK) {
+        error = nvs_commit(s_store);
+    }
+    free(snapshot);
+    return error == ESP_OK ? erase_marker(key) : error;
+}
+
+static esp_err_t recover_td_journal(void)
+{
+    const struct { const char *key; td_operation_t operation; } markers[] = {
+        {"pending_clear2", TD_CLEAR_ALL},
+        {"pending_delauto", TD_CLEAR_AUTOMATIC},
+        {"clear_heart", TD_CLEAR_HEART},
+    };
+    for (unsigned i = 0; i < sizeof(markers) / sizeof(*markers); ++i) {
+        esp_err_t error = recover_td_snapshot(markers[i].key, markers[i].operation);
+        if (error != ESP_OK && error != ESP_ERR_NVS_NOT_FOUND) {
+            return error;
+        }
+    }
+    esp_err_t error = recover_td_snapshot("pending_delone2", TD_DELETE_RECORD);
+    if (error == ESP_ERR_NVS_NOT_FOUND) {
+        error = recover_td_snapshot("pending_delone", TD_DELETE_RECORD_V1);
+    }
+    return error == ESP_ERR_NVS_NOT_FOUND ? ESP_OK : error;
+}
+
+// The separate TD staging partition uses a different two-log protocol. Check
+// its markers before Yunji changes the shared movement namespace.
+static esp_err_t check_td_partition(void)
+{
+    esp_err_t error = nvs_flash_init_partition("heart_data");
+    if (error != ESP_OK) {
+        return error == ESP_ERR_NOT_FOUND ? ESP_OK : error;
+    }
+    nvs_handle_t source;
+    error = nvs_open_from_partition("heart_data", "td_recovery", NVS_READONLY, &source);
+    if (error == ESP_OK) {
+        size_t size = 0;
+        error = nvs_get_blob(source, "backup_import", NULL, &size);
+        if (error == ESP_ERR_NVS_NOT_FOUND) {
+            error = nvs_get_blob(source, "clear_heart", NULL, &size);
+        }
+        nvs_close(source);
+        if (error != ESP_ERR_NVS_NOT_FOUND) {
+            return error == ESP_OK ? ESP_ERR_INVALID_STATE : error;
+        }
+    } else if (error != ESP_ERR_NVS_NOT_FOUND) {
+        return error;
+    }
+    error = nvs_open_from_partition("heart_data", "heart_monitor", NVS_READONLY, &source);
+    if (error == ESP_OK) {
+        uint32_t phase;
+        error = nvs_get_u32(source, "old_namespace", &phase);
+        nvs_close(source);
+        if (error != ESP_ERR_NVS_NOT_FOUND) {
+            return error == ESP_OK && (phase != 1 && phase != 2) ? ESP_ERR_INVALID_STATE : error;
+        }
+    } else if (error != ESP_ERR_NVS_NOT_FOUND) {
+        return error;
+    }
+    error = nvs_open_from_partition(STORE_PARTITION, "heart_monitor", NVS_READONLY, &source);
+    if (error == ESP_OK) {
+        nvs_iterator_t iterator = NULL;
+        error = nvs_entry_find_in_handle(source, NVS_TYPE_ANY, &iterator);
+        nvs_release_iterator(iterator);
+        nvs_close(source);
+        if (error == ESP_OK) {
+            return ESP_ERR_INVALID_STATE;
+        }
+    }
+    return error == ESP_ERR_NVS_NOT_FOUND ? ESP_OK : error;
+}
+
+static esp_err_t read_td_heart(uint32_t sequence, movement_heart_record_t *heart)
+{
+    char key[10];
+    snprintf(key, sizeof(key), "a%08" PRIx32, sequence);
+    uint8_t bpm;
+    esp_err_t error = nvs_get_u8(s_store, key, &bpm);
+    if (error != ESP_OK) {
+        return error;
+    }
+    if (bpm == MOVEMENT_RECORD_NO_SIGNAL_DATA) {
+        heart->heart_quality = MOVEMENT_HEART_QUALITY_MISSING;
+        return ESP_OK;
+    }
+    if (bpm < MOVEMENT_HEART_MIN_BPM || bpm > MOVEMENT_HEART_MAX_BPM) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    heart->automatic_bpm = bpm;
+    uint32_t group = (sequence - 1) / 32;
+    uint32_t mask = UINT32_C(1) << ((sequence - 1) % 32);
+    const char prefixes[] = {'m', 'p', 'h', 'q', 'i', 'e'};
+    for (unsigned i = 0; i < sizeof(prefixes); ++i) {
+        char prefix = prefixes[i];
+        snprintf(key, sizeof(key), "%c%08" PRIx32, prefix, group);
+        uint32_t flags;
+        error = nvs_get_u32(s_store, key, &flags);
+        if (error == ESP_ERR_NVS_NOT_FOUND) {
+            continue;
+        }
+        if (error != ESP_OK) {
+            return error;
+        }
+        if (flags & mask) {
+            switch (prefix) {
+            case 'p': heart->movement_saved = true; heart->suspected_movement = true; break;
+            case 'm': heart->suspected_movement = true; break;
+            case 'h': heart->detail_only = true; break;
+            case 'q': heart->heart_quality = MOVEMENT_HEART_QUALITY_MEASURED; break;
+            case 'i': heart->heart_quality = MOVEMENT_HEART_QUALITY_INFERRED; break;
+            case 'e': heart->heart_quality = MOVEMENT_HEART_QUALITY_ESTIMATED; break;
+            }
+        }
+    }
+    return ESP_OK;
+}
+
+static esp_err_t erase_td_keys(nvs_type_t type, const char *prefixes)
+{
+    nvs_iterator_t iterator = NULL;
+    esp_err_t error = nvs_entry_find_in_handle(s_store, type, &iterator);
+    unsigned scanned = 0;
+    while (error == ESP_OK) {
+        nvs_entry_info_t entry;
+        error = nvs_entry_info(iterator, &entry);
+        if (error != ESP_OK) {
+            break;
+        }
+        if (strlen(entry.key) == 9 && strchr(prefixes, entry.key[0]) &&
+            strspn(entry.key + 1, "0123456789abcdef") == 8) {
+            error = nvs_erase_key(s_store, entry.key);
+            if (error != ESP_OK) {
+                nvs_release_iterator(iterator);
+                return error;
+            }
+        }
+        if (++scanned % 32 == 0) {
+            vTaskDelay(1);
+        }
+        error = nvs_entry_next(&iterator);
+    }
+    nvs_release_iterator(iterator);
+    return error == ESP_ERR_NVS_NOT_FOUND ? ESP_OK : error;
+}
+
+static esp_err_t pack_td_records(movement_log_t *log)
+{
+    uint32_t stage = 0;
+    esp_err_t error = nvs_get_u32(s_store, TD_PACK_KEY, &stage);
+    if (error != ESP_OK && error != ESP_ERR_NVS_NOT_FOUND) {
+        return error;
+    }
+    if (stage == 2) {
+        return ESP_OK;
+    }
+    if (stage > 2) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!stage) {
+        for (unsigned i = 0; i < log->count; ++i) {
+            movement_record_t record = movement_log_record(log, i);
+            uint32_t sequence = log->last_sequence - i;
+            if (!record.flags) {
+                movement_heart_record_t heart = {0};
+                error = read_td_heart(sequence, &heart);
+                if (error == ESP_OK) {
+                    record = movement_record_with_heart(record.stamp, heart);
+                    if (!movement_record_valid(record)) {
+                        return ESP_ERR_INVALID_STATE;
+                    }
+                    error = write_record(sequence, record);
+                    if (error == ESP_OK) {
+                        ++record.stamp;
+                        log->slots[movement_slot(sequence)] = record;
+                    }
+                }
+                if (error != ESP_OK && error != ESP_ERR_NVS_NOT_FOUND) {
+                    return error;
+                }
+            }
+            if ((i + 1) % 32 == 0) {
+                vTaskDelay(1);
+            }
+        }
+        // Finish tagging in place before any later compaction can reuse old sequences.
+        error = nvs_commit(s_store);
+        if (error == ESP_OK) {
+            error = nvs_set_u32(s_store, TD_PACK_KEY, 1);
+        }
+        if (error == ESP_OK) {
+            error = nvs_commit(s_store);
+        }
+        if (error != ESP_OK) {
+            return error;
+        }
+    }
+    error = erase_td_keys(NVS_TYPE_U8, "a");
+    if (error == ESP_OK) {
+        error = erase_td_keys(NVS_TYPE_U32, "mphqie");
+    }
+    if (error == ESP_OK) {
+        error = nvs_commit(s_store);
+    }
+    if (error == ESP_OK) {
+        error = nvs_set_u32(s_store, TD_PACK_KEY, 2);
+    }
+    return error == ESP_OK ? nvs_commit(s_store) : error;
+}
+
+esp_err_t movement_store_read_early_monitor(movement_record_t records[MOVEMENT_LEGACY_HEART_CAPACITY], unsigned *count)
+{
+    struct { uint32_t stamp, bpm; } entries[MOVEMENT_LEGACY_HEART_CAPACITY];
+    size_t size = sizeof(entries);
+    *count = 0;
+    esp_err_t error = nvs_get_blob(s_store, EARLY_MONITOR_KEY, entries, &size);
+    if (error != ESP_OK) {
+        return error == ESP_ERR_NVS_NOT_FOUND ? ESP_OK : error;
+    }
+    if (size > sizeof(entries) || size % sizeof(entries[0])) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    unsigned total = size / sizeof(entries[0]);
+    for (unsigned i = 0; i < total; ++i) {
+        unsigned index = total - 1 - i;
+        if (entries[index].bpm < MOVEMENT_HEART_MIN_BPM || entries[index].bpm > MOVEMENT_HEART_MAX_BPM ||
+            !movement_stamp_valid(entries[index].stamp)) {
+            return ESP_ERR_INVALID_STATE;
+        }
+        records[i] = movement_record_from_data(entries[index].stamp, entries[index].bpm);
+    }
+    *count = total;
+    return ESP_OK;
+}
+
+esp_err_t movement_store_remove_early_monitor(void)
+{
+    return erase_marker(EARLY_MONITOR_KEY);
+}
+
 esp_err_t movement_store_open(movement_log_t *log)
 {
     esp_err_t error = nvs_flash_init_partition(STORE_PARTITION);
+    if (error != ESP_OK) {
+        return error;
+    }
+    error = check_td_partition();
     if (error != ESP_OK) {
         return error;
     }
@@ -186,7 +720,13 @@ esp_err_t movement_store_open(movement_log_t *log)
     }
 
     pending_import_t pending = {0};
-    error = recover_clear(log);
+    error = recover_td_journal();
+    if (error == ESP_OK) {
+        error = recover_clear(log);
+    }
+    if (error == ESP_OK) {
+        error = recover_rewrite();
+    }
     if (error == ESP_OK) {
         error = read_pending_import(&pending);
     }
@@ -215,11 +755,15 @@ esp_err_t movement_store_open(movement_log_t *log)
     }
     nvs_release_iterator(iterator);
     if (error == ESP_ERR_NVS_NOT_FOUND && movement_restore_finish(log, &restore)) {
-        if (!pending.count) {
-            return ESP_OK;
-        }
-        if (log->last_sequence == pending.before && pending.count <= MOVEMENT_CAPACITY - log->count) {
-            error = rollback_import(&pending);
+        if (!pending.count ||
+            (log->last_sequence == pending.before && pending.count <= MOVEMENT_CAPACITY - log->count)) {
+            error = pending.count ? rollback_import(&pending) : ESP_OK;
+            if (error == ESP_OK) {
+                error = pack_td_records(log);
+            }
+            if (error == ESP_OK) {
+                error = recover_save_movement(log);
+            }
             if (error != ESP_OK) {
                 // Retain the restored history for viewing, while disabling writes.
                 nvs_close(s_store);
@@ -252,7 +796,14 @@ static bool settings_valid(movement_settings_t settings)
     return (settings.theme == MOVEMENT_THEME_PINK || settings.theme == MOVEMENT_THEME_DARK) &&
            settings.volume <= 100 && settings.brightness >= MOVEMENT_BRIGHTNESS_MIN &&
            settings.brightness <= 100 && settings.hourly_reference <= MOVEMENT_REFERENCE_MAX &&
-           settings.daily_reference <= MOVEMENT_REFERENCE_MAX;
+           settings.daily_reference <= MOVEMENT_REFERENCE_MAX &&
+           (!settings.heart_movement_min_bpm ||
+            (settings.heart_movement_min_bpm >= MOVEMENT_HEART_MIN_BPM &&
+             settings.heart_movement_min_bpm <= MOVEMENT_HEART_MAX_BPM)) &&
+           settings.heart_analysis_rate >= MOVEMENT_HEART_ANALYSIS_RATE_MIN &&
+           settings.heart_analysis_rate <= MOVEMENT_HEART_ANALYSIS_RATE_MAX &&
+           settings.heart_min_coverage_seconds >= MOVEMENT_HEART_COVERAGE_SECONDS_MIN &&
+           settings.heart_min_coverage_seconds <= MOVEMENT_HEART_COVERAGE_SECONDS_MAX;
 }
 
 static esp_err_t read_legacy_settings(movement_settings_t *settings)
@@ -272,34 +823,55 @@ static esp_err_t read_legacy_settings(movement_settings_t *settings)
         guard_disabled = (theme_flags & SETTINGS_GUARD_DISABLED) != 0;
         theme_flags &= ~SETTINGS_GUARD_DISABLED;
     }
-    *settings = (movement_settings_t){
-        .theme = (movement_theme_t)theme_flags,
-        .volume = (uint8_t)(value >> 8),
-        .brightness = (uint8_t)value,
-        .record_guard_disabled = guard_disabled,
-    };
+    settings->theme = (movement_theme_t)theme_flags;
+    settings->volume = (uint8_t)(value >> 8);
+    settings->brightness = (uint8_t)value;
+    settings->record_guard_disabled = guard_disabled;
     return ESP_OK;
 }
 
 esp_err_t movement_store_get_settings(movement_settings_t *settings)
 {
     *settings = (movement_settings_t)MOVEMENT_SETTINGS_DEFAULT;
-    movement_settings_t decoded;
-    stored_settings_t stored;
-    size_t size = sizeof(stored);
+    movement_settings_t decoded = *settings;
+    stored_settings_t stored = {0};
+    bool has_coverage = true;
+    bool has_analysis_rate = true;
+    size_t expected_size = sizeof(stored);
+    size_t size = expected_size;
     esp_err_t error = nvs_get_blob(s_store, SETTINGS_KEY, &stored, &size);
+    if (error == ESP_ERR_NVS_NOT_FOUND) {
+        has_coverage = false;
+        expected_size = size = SETTINGS_V5_SIZE;
+        error = nvs_get_blob(s_store, SETTINGS_V5_KEY, &stored, &size);
+    }
+    if (error == ESP_ERR_NVS_NOT_FOUND) {
+        has_analysis_rate = false;
+        size = expected_size;
+        error = nvs_get_blob(s_store, SETTINGS_V4_KEY, &stored, &size);
+    }
+    if (error == ESP_ERR_NVS_NOT_FOUND) {
+        expected_size = size = sizeof(stored.base);
+        error = nvs_get_blob(s_store, SETTINGS_V3_KEY, &stored, &size);
+    }
     if (error == ESP_OK) {
-        if (size != sizeof(stored) || (stored.flags & ~SETTINGS_GUARD_DISABLED)) {
+        if (size != expected_size || stored.reserved || (!has_analysis_rate && stored.heart_analysis_rate) ||
+            (stored.base.flags & ~SETTINGS_GUARD_DISABLED)) {
             return ESP_ERR_INVALID_STATE;
         }
-        decoded = (movement_settings_t){
-            .theme = (movement_theme_t)stored.theme,
-            .volume = stored.volume,
-            .brightness = stored.brightness,
-            .record_guard_disabled = (stored.flags & SETTINGS_GUARD_DISABLED) != 0,
-            .hourly_reference = stored.hourly_reference,
-            .daily_reference = stored.daily_reference,
-        };
+        decoded.heart_movement_min_bpm = stored.heart_movement_min_bpm;
+        if (has_analysis_rate) {
+            decoded.heart_analysis_rate = stored.heart_analysis_rate;
+        }
+        if (has_coverage) {
+            decoded.heart_min_coverage_seconds = stored.heart_min_coverage_seconds;
+        }
+        decoded.theme = (movement_theme_t)stored.base.theme;
+        decoded.volume = stored.base.volume;
+        decoded.brightness = stored.base.brightness;
+        decoded.record_guard_disabled = (stored.base.flags & SETTINGS_GUARD_DISABLED) != 0;
+        decoded.hourly_reference = stored.base.hourly_reference;
+        decoded.daily_reference = stored.base.daily_reference;
     } else if (error == ESP_ERR_NVS_NOT_FOUND) {
         error = read_legacy_settings(&decoded);
         if (error == ESP_ERR_NVS_NOT_FOUND) {
@@ -322,12 +894,17 @@ esp_err_t movement_store_set_settings(movement_settings_t settings)
         return ESP_ERR_INVALID_ARG;
     }
     const stored_settings_t stored = {
-        .hourly_reference = settings.hourly_reference,
-        .daily_reference = settings.daily_reference,
-        .theme = settings.theme,
-        .volume = settings.volume,
-        .brightness = settings.brightness,
-        .flags = settings.record_guard_disabled ? SETTINGS_GUARD_DISABLED : 0,
+        .base = {
+            .hourly_reference = settings.hourly_reference,
+            .daily_reference = settings.daily_reference,
+            .theme = settings.theme,
+            .volume = settings.volume,
+            .brightness = settings.brightness,
+            .flags = settings.record_guard_disabled ? SETTINGS_GUARD_DISABLED : 0,
+        },
+        .heart_movement_min_bpm = settings.heart_movement_min_bpm,
+        .heart_analysis_rate = settings.heart_analysis_rate,
+        .heart_min_coverage_seconds = settings.heart_min_coverage_seconds,
     };
     // Store both references and the other settings in a single NVS entry.
     esp_err_t error = nvs_set_blob(s_store, SETTINGS_KEY, &stored, sizeof(stored));
@@ -338,7 +915,9 @@ static esp_err_t write_record(uint32_t sequence, movement_record_t record)
 {
     char key[5];
     record_key(key, sequence);
-    uint32_t encoded = sequence ^ (record.flags ? RECORD_TAG | record.flags : 0);
+    uint32_t tag = movement_record_is_heart(record) ? movement_record_automatic_data(record) :
+                   record.flags ? RECORD_TAG | record.flags : 0;
+    uint32_t encoded = sequence ^ tag;
     return nvs_set_u64(s_store, key, (uint64_t)encoded << 32 | record.stamp);
 }
 
@@ -398,10 +977,47 @@ esp_err_t movement_store_import(movement_log_t *log, const movement_record_t *re
     return error;
 }
 
-esp_err_t movement_store_undo(movement_log_t *log)
+esp_err_t movement_store_rollback_append(movement_log_t *log, uint32_t before, unsigned count)
 {
-    if (!log->count) {
+    if (log->last_sequence < before || log->last_sequence - before > count ||
+        log->last_sequence - before > log->count) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    // Work from the newest slot down so a reset leaves a contiguous journal.
+    while (log->last_sequence > before) {
+        char key[5];
+        record_key(key, log->last_sequence);
+        esp_err_t error = nvs_erase_key(s_store, key);
+        if (error != ESP_OK && error != ESP_ERR_NVS_NOT_FOUND) {
+            return error;
+        }
+        movement_log_undo(log);
+        if (log->last_sequence % 32 == 0) {
+            vTaskDelay(1);
+        }
+    }
+    return nvs_commit(s_store);
+}
+
+esp_err_t movement_store_delete(movement_log_t *log, uint32_t sequence)
+{
+    if (!movement_log_contains(log, sequence) ||
+        !movement_record_visible_in_details(movement_log_record(log, log->last_sequence - sequence))) {
         return ESP_ERR_NOT_FOUND;
+    }
+    unsigned newer = log->last_sequence - sequence;
+    if (newer) {
+        pending_rewrite_t *rewrite = malloc(rewrite_size(newer));
+        if (!rewrite) {
+            return ESP_ERR_NO_MEM;
+        }
+        *rewrite = (pending_rewrite_t){.first = sequence, .before_count = newer + 1, .count = newer};
+        for (unsigned i = 0; i < newer; ++i) {
+            rewrite->records[i] = movement_log_record(log, newer - 1 - i);
+        }
+        esp_err_t error = rewrite_tail(log, rewrite);
+        free(rewrite);
+        return error;
     }
     char key[5];
     record_key(key, log->last_sequence);
@@ -412,6 +1028,68 @@ esp_err_t movement_store_undo(movement_log_t *log)
     if (error == ESP_OK) {
         movement_log_undo(log);
     }
+    return error;
+}
+
+esp_err_t movement_store_undo(movement_log_t *log)
+{
+    uint32_t sequence;
+    return movement_log_latest_entry(log, NULL, &sequence) ? movement_store_delete(log, sequence) : ESP_ERR_NOT_FOUND;
+}
+
+esp_err_t movement_store_update_time(movement_log_t *log, uint32_t sequence, uint32_t stamp)
+{
+    if (!movement_log_contains(log, sequence) || !movement_stamp_valid(stamp)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    movement_record_t record = movement_log_record(log, log->last_sequence - sequence);
+    if (!movement_record_visible_in_details(record)) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    if (record.stamp == stamp) {
+        return ESP_OK;
+    }
+    record.stamp = stamp;
+    esp_err_t error = write_record(sequence, record);
+    if (error == ESP_OK) {
+        error = nvs_commit(s_store);
+    }
+    if (error == ESP_OK) {
+        ++record.stamp;
+        log->slots[movement_slot(sequence)] = record;
+    }
+    return error;
+}
+
+esp_err_t movement_store_keep_details(movement_log_t *log)
+{
+    unsigned tail_count = log->count;
+    while (tail_count) {
+        movement_record_t record = movement_log_record(log, tail_count - 1);
+        if (movement_record_is_heart(record) &&
+            (!movement_record_visible_in_details(record) || !movement_record_heart(record).detail_only)) {
+            break;
+        }
+        --tail_count;
+    }
+    if (!tail_count) {
+        return ESP_OK;
+    }
+
+    pending_rewrite_t *rewrite = malloc(rewrite_size(tail_count));
+    if (!rewrite) {
+        return ESP_ERR_NO_MEM;
+    }
+    *rewrite = (pending_rewrite_t){.first = log->last_sequence - tail_count + 1, .before_count = tail_count};
+    for (unsigned i = 0; i < tail_count; ++i) {
+        movement_record_t record = movement_log_record(log, tail_count - 1 - i);
+        if (!movement_record_visible_in_details(record)) {
+            continue;
+        }
+        rewrite->records[rewrite->count++] = movement_record_is_heart(record) ? movement_record_as_detail(record) : record;
+    }
+    esp_err_t error = rewrite_tail(log, rewrite);
+    free(rewrite);
     return error;
 }
 

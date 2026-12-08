@@ -17,9 +17,20 @@ _Firmware UI rendered locally with sample records._
 3. Hold OK on Home to open the menu. The first three items are Undo Latest Entry, Today's Statistics, and Seven-Day Trend. The undo confirmation shows the latest saved entry's type, time, and strength mark. Press OK to confirm. Hold OK for about 0.5 seconds and release it to go back.
 4. Today's Statistics displays fetal movement bars and a contraction line on one chart. Use Up for the full day and Down for the last 60 minutes. Below the chart are the fetal movement peak and the interval between the two latest contractions logged in the selected period. Press OK to open Record Details for that period.
 5. Seven-Day Trend shows the daily count for each type. Press Up or Down to select a date or hold either button to move by a week. Press OK for the selected day's details.
-6. Record Details combines both types, newest timestamp first. When times tie, the last saved entry appears first. Each entry shows its number within that day's records of the same type, counted from earliest to latest. Use Up and Down to page and press OK to cycle through All, Fetal Movement, and Contractions. On multiple pages, the page number appears at the bottom below the button hints. On a subpage, hold OK for about 0.5 seconds and release it to go back one page. Hold for 1.5 seconds to return home.
+6. Record Details combines both types, newest timestamp first. When times tie, the last saved entry appears first. Each entry shows its number within that day's records of the same type, counted from earliest to latest. Press OK at the top of the list to cycle through All, Fetal Movement, and Contractions. Use Up and Down to select an entry, or hold either key to page. Press OK on an entry to edit its time to the second or confirm its deletion. On a subpage, hold OK for about 0.5 seconds and release it to go back one page. Hold for 1.5 seconds to return home.
 
 The 60-minute window can cross midnight. Manual clock changes affect subsequent entries. Supported dates range from 2020 through 2099.
+
+In the full-day Today's Statistics chart, dashed outlines show an hourly fetal movement reference from the current hour onward. Each outline averages manual entries in that hour over the past 14 days using dates with entries. One date contributes its count, and hours with no matching dates stay blank. Short-press Up or Down to switch between the full day and the last 60 minutes. When the full-day chart shows outlines, hold Up or Down to select a reference hour and see its count. The outlines update at the hour and at midnight.
+
+## Experimental fetal heart monitoring
+
+1. Hold OK on Home and select Fetal Heart Monitoring (Experimental). Follow the placement guide, set the clock if prompted, and select Start Monitoring. A 60-minute countdown starts once the microphone is ready. Each record requires a full minute of both audio and device time. Minutes with insufficient beat coverage are marked Invalid.
+2. Press OK on Heart Rate Trend to open Fetal Heart Records. Larger dots mark suspected movements, and invalid minutes leave gaps. Signal Waveform shows the last eight seconds of heart-sound strength and low-frequency changes. Capture continues on these pages and while the screen is off.
+3. After pausing or stopping, select Save Automatic Movements to preview suspected movements. Press OK again to copy them to Record Details with their original timestamps. Both the device and the phone show the acoustic BPM estimate in Record Details. You can edit or delete a copy while its original BPM and time stay in Heart Rate Trend. Home and the statistics charts count manual entries.
+4. Heart Settings controls analysis frequency, minimum reliable beat coverage, and an optional minimum BPM for suspected movements. The defaults are two analyses per second and 10 seconds of reliable beat coverage. Select Save Settings to apply changes. Hold OK on the monitoring page to open the exit confirmation. Clearing from Heart Settings or choosing Clear and Exit clears monitor records, the waveform, and pending movements. Both actions keep manual records and confirmed copies.
+
+The microphone can pick up the mother's heartbeat, body motion, and clothing noise. The BPM estimates and suspected movement marks are for experimentation. If movement decreases, stops, or changes from its usual pattern, contact your maternity care team immediately. [NHS guidance on fetal movements](https://www.nhs.uk/pregnancy/keeping-well/your-babys-movements/)
 
 ## Settings
 
@@ -34,9 +45,9 @@ Hold OK from Home and select Settings. Use Up and Down to select an item and OK 
 | Recording protection | Defaults to one minute per type. Another entry of the same type is blocked during its countdown. Select Off to save consecutive entries. |
 | Hourly reference | Sets a reference line for fetal movement on the full-day chart. Off by default. |
 | Daily reference | Sets a reference line for fetal movement on the seven-day trend. Off by default. |
-| Clear Records | Opens confirmation showing how many entries of both types will be deleted. |
+| Clear Records | Opens confirmation showing how many manual entries and confirmed copies will be deleted. |
 
-Clear Records starts on Cancel. To delete all local entries, press Down to select Confirm Clear, then press OK. Deletion is permanent. If the device loses power while clearing records, it resumes when it starts up again.
+Clear Records starts on Cancel. To clear Record Details, press Down to select Confirm Clear, then press OK. If the device loses power while clearing records, it resumes when it starts up again.
 
 ## Hourly and daily reference lines
 
@@ -63,15 +74,15 @@ When you turn the device back on with the hardware power button, it opens a pass
 
 1. Hold OK on Home, select Data Management and press OK. On your phone, join the Wi-Fi hotspot shown on the device. It accepts one connection at a time without a password.
 2. Open the sign-in page or visit `http://192.168.4.1` in the phone's browser. If prompted, stay connected to the hotspot. The page also syncs the clock when the device needs the time.
-3. Record Details lists fetal movements and contractions newest first. Filter by date or type. Each row shows its number within that day and type, and its Strong mark if present.
-4. Switch to Import and Export on the web page. Select Download backup to save a `.tdbak` file. To import, choose a backup and select Check backup. Review the number of new entries and confirm or cancel on the web page.
+3. Record Details lists fetal movements and contractions newest first. Filter by date or type. Each row offers time editing and confirmed deletion.
+4. Switch to Import and Export on the web page. Download Backup saves both journals and Yunji's type and strength data. Download TD-Compatible Heart Backup exports the original monitoring records for TD v0.8.0. To import, choose a `.tdbak` file and select Check Backup. Review the number of entries and confirmation updates, then confirm or cancel on the web page.
 5. You can continue using the page after each operation. Hold OK on the device for about 0.5 seconds and release it to close the hotspot and return to the menu. Hold for 1.5 seconds to go straight home. Leaving before confirming an import cancels it.
 
-The new firmware reads old backups as fetal movement records. Import keeps existing entries. When timestamps, types, and strength marks match, the merge keeps the larger occurrence count. Reimporting the same backup leaves the count unchanged. The device reports when an import would exceed 4,096 entries. Files transfer directly through the device hotspot.
+Yunji can read older Yunji and `passport-td` backup files. The new Yunji format restores details and monitoring independently. A confirmed movement in an older mixed backup restores both the original monitor record and its copy if the original is present. Imports commit both journals together and retain confirmations from either side. After an interruption, startup recovers either the original journals or the completed import. The device reports when an import would exceed 4,096 entries in either journal. Files transfer directly through the device hotspot.
 
 ## Local records
 
-The device keeps up to 4,096 entries. When full, each new entry replaces the earliest one still stored. A saved entry survives power-off and battery depletion. Confirm the clock again after a complete power loss. Records live in a dedicated, unencrypted `movement` NVS partition (320 KiB starting at `0x7b0000`). A full-chip erase clears them.
+Record Details and heart monitoring each hold 4,096 entries. New measurements replace the oldest monitoring record at capacity. Manual entries replace the oldest detail at capacity. Copying confirmed movements reports insufficient space if they cannot fit in details. An upgrade that keeps the data partition separates older mixed journals and migrates TD's separate heart markers with their records. Both journals are stored separately within the `movement` NVS partition by default (320 KiB starting at `0x7b0000`). Confirm the clock again after a complete power loss. A full-chip erase clears both journals.
 
 ## Build and flash
 
@@ -96,3 +107,5 @@ cd passport-yd
 - Change brightness and recording tone, then leave Settings and restart to verify the saved values. Check clock editing and the clear confirmation screen in Settings.
 - Check the date filter, type filter and pagination on the phone. Export a mixed backup, leave Data Management, undo the latest entry, then open the page again and check the backup. Test cancelling and confirming the import. Verify the restored numbering, type and strength, reimport the same backup to check duplicate handling, and import a legacy fetal movement backup.
 - Verify that the hotspot stays connected after both import and export, still accepts transfers after two minutes, and turns off when you leave Data Management. Check phone clock sync and current draw with the screen on, dimmed and off.
+- Check microphone warm-up, minute records, tones, capture with the screen off, pause and resume, the trend, and the waveform. Confirm that saved suspected movements show a BPM in both device and phone details. Edit the copy's time and delete it, then check that its original time and BPM stay in the trend. Test both monitoring clear actions, full backups, and the TD-compatible export.
+- Check the full-day chart with one, two, and zero matching dates. Switch to the last 60 minutes and back, then verify that the outlines update at midnight.

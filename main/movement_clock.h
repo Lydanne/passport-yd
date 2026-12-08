@@ -13,7 +13,7 @@ typedef struct {
     movement_date_t date;
     movement_date_t before_field;
     movement_date_field_t field;
-    bool editing;
+    bool editing, show_seconds;
 } movement_clock_editor_t;
 
 // The phone sends civil milliseconds since 2020-01-01 as decimal digits.

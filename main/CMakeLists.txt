@@ -1,6 +1,6 @@
 idf_component_register(
-    SRCS "movement_app.c" "movement_backup.c" "movement_clock.c" "movement_dns.c"
-         "movement_idle.c" "movement_log.c" "movement_settings.c" "movement_sound.c"
+    SRCS "movement_app.c" "movement_backup.c" "movement_clock.c" "movement_dns.c" "movement_heart.c"
+         "movement_idle.c" "movement_log.c" "movement_monitor_store.c" "movement_settings.c" "movement_sound.c"
          "movement_store.c" "movement_transfer.c" "movement_ui.c"
          "../assets/fonts/movement_font_16.c" "../assets/fonts/movement_font_24.c"
     INCLUDE_DIRS "."
