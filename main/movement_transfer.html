@@ -5,109 +5,372 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>孕记</title>
   <style>
-    body {
-      margin: 2rem auto;
-      padding: 0 1rem;
-      max-width: 28rem;
-      font: 1rem system-ui;
-      background: #fff6f1;
+    :root {
       color: #382334;
+      background: #fcf4f5;
+      font: 16px/1.5 system-ui, sans-serif;
     }
-    section { padding: 1rem; margin: 1rem 0; border-radius: 1rem; background: #fffdfa; }
-    h2 { font-size: 1.125rem; margin: 0 0 .75rem; }
-    a, button {
-      display: inline-block;
-      padding: .65rem .9rem;
-      border: 0;
+    *, *::before, *::after { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { max-width: 38rem; margin: 0 auto; padding: 1.5rem 1rem 2rem; }
+    h1, h2, p { margin: 0; }
+    h1 { font-size: 1.5rem; }
+    h2 { font-size: 1.125rem; }
+    p + p, h1 + p, section > * + *, #import-picker > * + * { margin-top: .75rem; }
+    .hint, .meta, small { color: #6b5265; }
+    nav, .actions, .filters, .pager, .record-info { display: flex; gap: .5rem; align-items: center; }
+    nav { margin: 1rem 0 .75rem; }
+    nav button { flex: 1; }
+    section { padding: 1rem; background: #fff; border: 1px solid #ebdce4; border-radius: .875rem; }
+    section + section { margin-top: .75rem; }
+    input, select, button, .button { font: inherit; min-height: 2.75rem; }
+    input, select {
+      min-width: 0;
+      max-width: 100%;
+      color: inherit;
+      background: #fff;
+      border: 1px solid #ceb9c6;
       border-radius: .5rem;
-      background: #842b48;
-      color: white;
-      font: inherit;
+      padding: .35rem .5rem;
     }
-    button:disabled { opacity: .65; }
-    input { display: block; margin: .8rem 0; max-width: 100%; }
-    #result { min-height: 2.5em; }
+    .filters label { flex: 1; min-width: 0; }
+    label > input, label > select { display: block; width: 100%; margin-top: .25rem; }
+    button, .button {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: .45rem .85rem;
+      border: 1px solid transparent;
+      border-radius: .55rem;
+      color: #fff;
+      background: #842b48;
+      text-decoration: none;
+      cursor: pointer;
+    }
+    .secondary, nav button[aria-pressed="false"] { background: #fff; color: #702442; border-color: #d9bdcc; }
+    button:disabled, input:disabled { opacity: .6; cursor: default; }
+    :focus-visible { outline: 2px solid #60409a; outline-offset: 2px; }
+    .record-info, .pager { justify-content: space-between; }
+    .records { padding: 0; margin-bottom: 0; list-style: none; }
+    .records li {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: .5rem;
+      padding: .65rem 0;
+      border-top: 1px solid #eee2e8;
+    }
+    .records time, .records small { display: block; }
+    .kind { flex: 0 0 auto; padding: .2rem .55rem; border-radius: .4rem; }
+    .fetal { color: #842b48; background: #f9e2e9; }
+    .contraction { color: #503380; background: #eee7f8; }
+    .actions { flex-wrap: wrap; }
+    #import-picker label, #file { display: block; }
+    #file { width: 100%; }
+    #import-result { min-height: 1.5em; }
   </style>
 </head>
 <body>
-  <h1>孕记</h1>
-  <p id="clock" role="status">正在连接设备…</p>
-  <p id="backup-hint" hidden>要备份记录，请在设备首页长按中键，选择「导出与导入」。</p>
-  <div id="backup-tools" hidden>
-    <section>
-      <h2>导出</h2>
-      <a href="/backup" download>下载备份</a>
+  <header>
+    <h1 id="page-title">孕记</h1>
+    <p id="clock" role="status">正在连接设备…</p>
+    <p id="management-hint" class="hint" hidden>结束后，在设备上长按 OK 退出并关闭热点。</p>
+    <p id="clock-hint" class="hint" hidden>要管理记录，请在设备首页长按 OK，选择「数据管理」。</p>
+  </header>
+  <main id="management" hidden>
+    <nav aria-label="数据管理">
+      <button id="show-records" type="button" aria-controls="records-panel" aria-pressed="true">记录明细</button>
+      <button id="show-backup" type="button" aria-controls="backup-panel" aria-pressed="false">导入导出</button>
+    </nav>
+    <section id="records-panel" aria-label="记录明细">
+      <div class="filters">
+        <label>类型
+          <select id="kind">
+            <option value="all">全部记录</option>
+            <option value="0">胎动</option>
+            <option value="1">宫缩</option>
+          </select>
+        </label>
+        <label>日期<input id="date" type="date"></label>
+      </div>
+      <div class="record-info">
+        <p id="record-status" class="meta" role="status">正在读取记录…</p>
+        <button id="clear-date" class="secondary" type="button" hidden>清除日期</button>
+        <button id="retry-records" class="secondary" type="button" hidden>重新读取</button>
+      </div>
+      <ol id="records" class="records"></ol>
+      <div id="pager" class="pager" hidden>
+        <button id="previous" class="secondary" type="button">上一页</button>
+        <span id="page-number" class="meta" aria-live="polite"></span>
+        <button id="next" class="secondary" type="button">下一页</button>
+      </div>
     </section>
-    <section>
-      <h2>导入</h2>
-      <label for="file">选择 .tdbak 备份文件</label>
-      <input id="file" type="file" accept=".tdbak,application/octet-stream">
-      <button id="upload" type="button">发送到设备</button>
-      <p id="result" role="status"></p>
-    </section>
-  </div>
+    <div id="backup-panel" hidden>
+      <section aria-labelledby="export-heading">
+        <h2 id="export-heading">导出备份</h2>
+        <a class="button" href="/backup" download>下载备份</a>
+      </section>
+      <section aria-labelledby="import-heading">
+        <h2 id="import-heading">导入备份</h2>
+        <div id="import-picker">
+          <p class="hint">选择 .tdbak 文件，确认后合并到已有记录。</p>
+          <label for="file">备份文件</label>
+          <input id="file" type="file" accept=".tdbak,application/octet-stream" disabled>
+          <button id="upload" type="button" disabled>检查备份</button>
+        </div>
+        <p id="import-result" class="meta" role="status"></p>
+        <div id="import-actions" class="actions" hidden>
+          <button id="confirm" type="button">确认导入</button>
+          <button id="cancel" class="secondary" type="button">取消</button>
+        </div>
+        <button id="retry-import-status" class="secondary" type="button" hidden>查看导入状态</button>
+      </section>
+    </div>
+  </main>
   <script>
-    const clock = document.querySelector('#clock');
-    const backupTools = document.querySelector('#backup-tools');
-    const backupHint = document.querySelector('#backup-hint');
-    const file = document.querySelector('#file');
-    const button = document.querySelector('#upload');
-    const result = document.querySelector('#result');
+    const select = id => document.getElementById(id);
+    const clock = select('clock');
+    const kind = select('kind');
+    const date = select('date');
+    const recordStatus = select('record-status');
+    const previous = select('previous');
+    const next = select('next');
+    const file = select('file');
+    const upload = select('upload');
+    const confirm = select('confirm');
+    const cancel = select('cancel');
+    const importResult = select('import-result');
+    const retryImportStatus = select('retry-import-status');
+    const transferHeaders = { 'X-Passport-Transfer': '1' };
+    const pendingStates = ['checking', 'saving', 'cancelling'];
+    const recordsPerPage = 8;
+    const epoch = Date.UTC(2020, 0, 1);
+    let records = [];
+    let page = 0;
+    let recordRequestSequence = 0;
+    let importStatus = { state: 'idle' };
+    let importRequestPending = false;
+    let pollTimer;
+
+    async function request(url, options) {
+      let response;
+      try {
+        response = await fetch(url, options);
+      } catch {
+        throw new Error('连接中断，请确认手机仍连接设备热点。');
+      }
+      if (!response.ok) throw new Error(await response.text() || '设备未能处理本次请求。');
+      return response;
+    }
+
+    function showPanel(showRecords) {
+      select('records-panel').hidden = !showRecords;
+      select('backup-panel').hidden = showRecords;
+      select('show-records').setAttribute('aria-pressed', String(showRecords));
+      select('show-backup').setAttribute('aria-pressed', String(!showRecords));
+    }
+
+    function formatRecords(entries) {
+      // The device sends newest saved entries first, including tied timestamps.
+      const sorted = entries.sort((left, right) => right[0] - left[0]);
+      const ordinals = new Map();
+      const result = [];
+      for (let index = sorted.length - 1; index >= 0; index--) {
+        const [stamp, flags] = sorted[index];
+        // The device stores local civil time. Preserve it across phone time zones.
+        const timestamp = new Date(epoch + stamp * 1000).toISOString().slice(0, 19);
+        const day = timestamp.slice(0, 10);
+        const recordKind = flags & 1;
+        const key = day + '/' + recordKind;
+        const ordinal = (ordinals.get(key) || 0) + 1;
+        ordinals.set(key, ordinal);
+        result.push({ timestamp, day, recordKind, ordinal, strong: (flags & 2) !== 0 });
+      }
+      return result.reverse();
+    }
+
+    function recordRow(record) {
+      const row = document.createElement('li');
+      const details = document.createElement('div');
+      const time = document.createElement('time');
+      const label = document.createElement('span');
+      const note = document.createElement('small');
+      time.dateTime = record.timestamp;
+      time.textContent = record.timestamp.replace('T', ' ');
+      label.className = record.recordKind ? 'kind contraction' : 'kind fetal';
+      label.textContent = record.recordKind ? '宫缩' : '胎动';
+      note.textContent = '第 ' + record.ordinal + ' 次' + (record.strong ? ' · 较强' : '');
+      details.append(time, note);
+      row.append(details, label);
+      return row;
+    }
+
+    function renderRecords() {
+      const selectedKind = kind.value;
+      const selectedDate = date.value;
+      const visible = records.filter(record =>
+        (selectedKind === 'all' || record.recordKind === Number(selectedKind)) &&
+        (!selectedDate || record.day === selectedDate)
+      );
+      const pages = Math.max(1, Math.ceil(visible.length / recordsPerPage));
+      page = Math.min(page, pages - 1);
+      const start = page * recordsPerPage;
+      select('records').replaceChildren(...visible.slice(start, start + recordsPerPage).map(recordRow));
+      recordStatus.textContent = visible.length ? '共 ' + visible.length + ' 笔' :
+        (records.length ? '没有符合条件的记录' : '暂无记录');
+      select('clear-date').hidden = !selectedDate;
+      select('pager').hidden = pages === 1;
+      select('page-number').textContent = (page + 1) + ' / ' + pages;
+      previous.disabled = page === 0;
+      next.disabled = page === pages - 1;
+    }
+
+    async function loadRecords() {
+      const sequence = ++recordRequestSequence;
+      const retry = select('retry-records');
+      retry.hidden = true;
+      try {
+        const response = await request('/records');
+        const entries = await response.json();
+        if (sequence !== recordRequestSequence) return;
+        records = formatRecords(entries);
+        renderRecords();
+      } catch (error) {
+        if (sequence !== recordRequestSequence) return;
+        recordStatus.textContent = error.message || '读取记录失败';
+        retry.hidden = false;
+      }
+    }
+
+    function changeFilter() {
+      page = 0;
+      renderRecords();
+    }
+
+    function changePage(change) {
+      page += change;
+      renderRecords();
+      recordStatus.scrollIntoView({ block: 'nearest' });
+    }
+
+    function updateImportControls() {
+      const waiting = pendingStates.includes(importStatus.state);
+      const ready = importStatus.state === 'ready';
+      select('import-picker').hidden = waiting || ready;
+      select('import-actions').hidden = !ready;
+      file.disabled = upload.disabled = waiting || ready || importRequestPending;
+      confirm.disabled = cancel.disabled = importRequestPending;
+    }
+
+    function showImportStatus(nextStatus) {
+      const { state, count } = nextStatus;
+      const completed = state === 'saved' &&
+        (importStatus.state !== 'saved' || importStatus.ticket !== nextStatus.ticket);
+      const leftSaving = importStatus.state === 'saving' && state !== 'saving';
+      importStatus = nextStatus;
+      const messages = {
+        idle: '',
+        checking: '正在检查备份…',
+        ready: '可导入 ' + count + ' 笔新记录。请选择确认或取消。',
+        saving: '正在保存记录…',
+        cancelling: '正在取消…',
+        saved: '已导入 ' + count + ' 笔。',
+        no_changes: '没有新的记录。',
+        full: '设备存储空间不足。',
+        failed: '导入失败，请查看设备。',
+        cancelled: '已取消导入。',
+      };
+      importResult.textContent = messages[state];
+      retryImportStatus.hidden = true;
+      updateImportControls();
+      clearTimeout(pollTimer);
+      if (pendingStates.includes(state)) pollTimer = setTimeout(refreshImport, 500);
+      if (completed) file.value = '';
+      if (completed || leftSaving) loadRecords();
+    }
+
+    async function refreshImport() {
+      try {
+        const response = await request('/restore');
+        showImportStatus(await response.json());
+      } catch {
+        importResult.textContent = '未能取得导入状态。请确认手机仍连接设备热点。';
+        retryImportStatus.hidden = false;
+      }
+    }
+
+    async function sendImportRequest(url, options, message) {
+      importRequestPending = true;
+      updateImportControls();
+      importResult.textContent = message;
+      try {
+        const response = await request(url, { method: 'POST', ...options });
+        showImportStatus(await response.json());
+      } catch (error) {
+        const previousStatus = importStatus;
+        await refreshImport();
+        if (importStatus.state === previousStatus.state && importStatus.ticket === previousStatus.ticket) {
+          importResult.textContent = error.message || '操作失败，请检查设备连接。';
+        }
+      } finally {
+        importRequestPending = false;
+        updateImportControls();
+      }
+    }
 
     async function openSession() {
       let session;
       try {
-        const response = await fetch('/session');
-        if (!response.ok) {
-          clock.textContent = await response.text();
-          return;
-        }
-        session = await response.json();
+        session = await (await request('/session')).json();
         if (session.clock) {
           clock.textContent = '正在同步本机时间…';
           const now = new Date();
-          const localMillis = now.getTime() - now.getTimezoneOffset() * 60000 - Date.UTC(2020, 0, 1);
-          const sync = await fetch('/clock', {
-            method: 'POST',
-            body: String(localMillis),
-            headers: { 'X-Passport-Transfer': '1' },
+          const localMillis = now.getTime() - now.getTimezoneOffset() * 60000 - epoch;
+          const response = await request('/clock', {
+            method: 'POST', body: String(localMillis), headers: transferHeaders,
           });
-          clock.textContent = await sync.text();
+          clock.textContent = await response.text();
         } else {
           clock.hidden = true;
         }
-      } catch {
-        clock.textContent = '连接中断，请查看设备屏幕，或重新打开网页';
+      } catch (error) {
+        clock.textContent = error.message || '连接中断，请重新打开网页。';
       }
-      if (session) {
-        backupTools.hidden = !session.backup;
-        backupHint.hidden = session.backup;
+      if (!session) return;
+      select('page-title').textContent = session.backup ? '孕记 · 数据管理' : '手机校时';
+      select('clock-hint').hidden = session.backup;
+      select('management-hint').hidden = !session.backup;
+      select('management').hidden = !session.backup;
+      if (session.backup) {
+        await refreshImport();
+        if (importStatus.state !== 'saving' && importStatus.state !== 'saved') loadRecords();
       }
     }
 
-    button.onclick = async () => {
+    select('show-records').onclick = () => showPanel(true);
+    select('show-backup').onclick = () => showPanel(false);
+    kind.onchange = date.onchange = changeFilter;
+    select('clear-date').onclick = () => { date.value = ''; changeFilter(); };
+    select('retry-records').onclick = loadRecords;
+    previous.onclick = () => changePage(-1);
+    next.onclick = () => changePage(1);
+    retryImportStatus.onclick = refreshImport;
+    upload.onclick = () => {
       if (!file.files.length) {
-        result.textContent = '请先选择备份文件';
+        importResult.textContent = '请先选择备份文件。';
         return;
       }
-      button.disabled = true;
-      result.textContent = '正在发送…';
-      try {
-        const response = await fetch('/restore', {
-          method: 'POST',
-          body: file.files[0],
-          headers: {
-            'Content-Type': 'application/octet-stream',
-            'X-Passport-Transfer': '1',
-          },
-        });
-        result.textContent = await response.text();
-        button.disabled = response.ok;
-      } catch {
-        result.textContent = '连接中断，请查看设备是否收到备份';
-        button.disabled = false;
-      }
+      sendImportRequest('/restore', {
+        body: file.files[0],
+        headers: { ...transferHeaders, 'Content-Type': 'application/octet-stream' },
+      }, '正在发送备份…');
     };
+    confirm.onclick = () => sendImportRequest('/restore/action', {
+      body: 's' + importStatus.ticket, headers: transferHeaders,
+    }, '正在确认导入…');
+    cancel.onclick = () => sendImportRequest('/restore/action', {
+      body: 'c' + importStatus.ticket, headers: transferHeaders,
+    }, '正在取消…');
 
     openSession();
   </script>

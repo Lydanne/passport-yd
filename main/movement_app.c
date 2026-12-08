@@ -185,14 +185,12 @@ static void open_details(bool from_today)
 static bool transfer_keeps_screen_on(void)
 {
     return s_view.page == MOVEMENT_BACKUP &&
-           (s_view.backup == MOVEMENT_BACKUP_ONLINE || s_view.backup == MOVEMENT_BACKUP_CLOSING);
+           (s_view.backup_ssid[0] || s_view.backup == MOVEMENT_BACKUP_CLOSING);
 }
 
 static void close_transfer(movement_backup_view_t result)
 {
-    unsigned received = 0;
-    movement_record_t **upload = result == MOVEMENT_BACKUP_CONFIRM ? &s_pending_records : NULL;
-    esp_err_t error = movement_transfer_stop(upload, &received);
+    esp_err_t error = movement_transfer_stop();
     if (error != ESP_OK) {
         ESP_LOGW(TAG, "Transfer cleanup failed: %s", esp_err_to_name(error));
         s_view.backup = MOVEMENT_BACKUP_CLOSING;
@@ -201,26 +199,47 @@ static void close_transfer(movement_backup_view_t result)
         return;
     }
 
+    free(s_pending_records);
+    s_pending_records = NULL;
     s_view.backup_ssid[0] = '\0';
     s_view.backup = result;
-    if (result == MOVEMENT_BACKUP_CANCELLED || (s_view.phone_clock && result == MOVEMENT_BACKUP_TIMEOUT)) {
+    if (result == MOVEMENT_BACKUP_CANCELLED) {
         s_view.page = s_transfer_exit_page;
-    } else if (result == MOVEMENT_BACKUP_CONFIRM) {
-        unsigned added;
-        movement_backup_merge_t merge = movement_backup_missing(&s_log, s_pending_records,
-                                                                 received, &added);
-        s_view.backup_count = added;
-        if (merge == MOVEMENT_BACKUP_MERGE_FULL) {
-            s_view.backup = MOVEMENT_BACKUP_FULL;
-        } else if (merge == MOVEMENT_BACKUP_MERGE_NO_MEMORY) {
-            s_view.backup = MOVEMENT_BACKUP_FAILED;
-        } else if (!added) {
-            s_view.backup = MOVEMENT_BACKUP_NO_CHANGES;
-        }
-        if (s_view.backup != MOVEMENT_BACKUP_CONFIRM) {
-            free(s_pending_records);
-            s_pending_records = NULL;
-        }
+    }
+}
+
+static void finish_import(movement_backup_view_t result, movement_import_status_t status)
+{
+    free(s_pending_records);
+    s_pending_records = NULL;
+    if (s_transfer_exit_page == MOVEMENT_HOME) {
+        close_transfer(MOVEMENT_BACKUP_CANCELLED);
+    } else {
+        s_view.backup = result;
+        movement_transfer_set_import_status(status, s_view.backup_count);
+    }
+}
+
+static void prepare_import(void)
+{
+    unsigned received;
+    s_pending_records = movement_transfer_take_upload(&received);
+    if (!s_view.store_ready) {
+        finish_import(MOVEMENT_BACKUP_FAILED, MOVEMENT_IMPORT_FAILED);
+        return;
+    }
+
+    movement_backup_merge_t merge = movement_backup_missing(&s_log, s_pending_records,
+                                                             received, &s_view.backup_count);
+    if (merge == MOVEMENT_BACKUP_MERGE_FULL) {
+        finish_import(MOVEMENT_BACKUP_FULL, MOVEMENT_IMPORT_FULL);
+    } else if (merge == MOVEMENT_BACKUP_MERGE_NO_MEMORY) {
+        finish_import(MOVEMENT_BACKUP_FAILED, MOVEMENT_IMPORT_FAILED);
+    } else if (!s_view.backup_count) {
+        finish_import(MOVEMENT_BACKUP_NO_CHANGES, MOVEMENT_IMPORT_NO_CHANGES);
+    } else {
+        s_view.backup = MOVEMENT_BACKUP_CONFIRM;
+        movement_transfer_set_import_status(MOVEMENT_IMPORT_READY, s_view.backup_count);
     }
 }
 
@@ -228,6 +247,8 @@ static void open_transfer(bool phone_clock)
 {
     s_view.page = MOVEMENT_BACKUP;
     s_view.backup = MOVEMENT_BACKUP_ONLINE;
+    s_view.backup_seconds = 0;
+    s_view.backup_count = 0;
     s_view.phone_clock = phone_clock;
     s_transfer_exit_page = phone_clock ? MOVEMENT_HOME : MOVEMENT_MENU;
     esp_err_t error = movement_transfer_start(phone_clock ? NULL : &s_log, !s_view.clock_ready,
@@ -259,16 +280,23 @@ static bool update_transfer(int64_t now)
     }
     switch (event) {
     case MOVEMENT_TRANSFER_EXPORTED:
-        close_transfer(MOVEMENT_BACKUP_SENT);
+        s_view.backup = MOVEMENT_BACKUP_SENT;
         return true;
     case MOVEMENT_TRANSFER_UPLOADED:
-        close_transfer(MOVEMENT_BACKUP_CONFIRM);
+        prepare_import();
+        return true;
+    case MOVEMENT_TRANSFER_IMPORT_CONFIRMED:
+        s_view.backup = MOVEMENT_BACKUP_SAVING;
+        return true;
+    case MOVEMENT_TRANSFER_IMPORT_CANCELLED:
+        s_view.backup_count = 0;
+        finish_import(MOVEMENT_BACKUP_ONLINE, MOVEMENT_IMPORT_CANCELLED);
         return true;
     case MOVEMENT_TRANSFER_CLOCK_RECEIVED:
         close_transfer(s_view.clock_ready ? MOVEMENT_BACKUP_CANCELLED : MOVEMENT_BACKUP_FAILED);
         return true;
     case MOVEMENT_TRANSFER_EXPIRED:
-        close_transfer(MOVEMENT_BACKUP_TIMEOUT);
+        close_transfer(MOVEMENT_BACKUP_CANCELLED);
         return true;
     case MOVEMENT_TRANSFER_ACTIVE: {
         bool changed = seconds_left != s_view.backup_seconds;
@@ -284,11 +312,12 @@ static void leave_transfer(bool directly_home)
     if (directly_home) {
         s_transfer_exit_page = MOVEMENT_HOME;
     }
+    if (s_view.backup == MOVEMENT_BACKUP_SAVING) {
+        return;
+    }
     if (transfer_keeps_screen_on()) {
         close_transfer(MOVEMENT_BACKUP_CANCELLED);
-    } else if (s_view.backup != MOVEMENT_BACKUP_SAVING) {
-        free(s_pending_records);
-        s_pending_records = NULL;
+    } else {
         s_view.page = s_transfer_exit_page;
     }
 }
@@ -312,8 +341,6 @@ static void transfer_action(key_action_t key)
     }
     if (key.held) {
         leave_transfer(false);
-    } else if (s_view.backup == MOVEMENT_BACKUP_CONFIRM) {
-        s_view.backup = MOVEMENT_BACKUP_SAVING;
     } else if (s_view.phone_clock && s_view.backup == MOVEMENT_BACKUP_ONLINE && !s_view.clock_ready) {
         close_transfer(MOVEMENT_BACKUP_CANCELLED);
         if (s_view.page == MOVEMENT_HOME) {
@@ -324,17 +351,14 @@ static void transfer_action(key_action_t key)
 
 static void save_import(void)
 {
-    bool saved = store_result(movement_store_import(&s_log, s_pending_records, s_view.backup_count));
-    free(s_pending_records);
-    s_pending_records = NULL;
-    s_view.backup = saved ? MOVEMENT_BACKUP_SAVED : MOVEMENT_BACKUP_FAILED;
+    bool saved = s_view.store_ready &&
+                 store_result(movement_store_import(&s_log, s_pending_records, s_view.backup_count));
     if (saved && s_view.selected_day < 0) {
         int oldest;
         movement_date_bounds(&s_log, &oldest, &s_view.selected_day);
     }
-    if (s_transfer_exit_page == MOVEMENT_HOME) {
-        s_view.page = MOVEMENT_HOME;
-    }
+    finish_import(saved ? MOVEMENT_BACKUP_SAVED : MOVEMENT_BACKUP_FAILED,
+                  saved ? MOVEMENT_IMPORT_SAVED : MOVEMENT_IMPORT_FAILED);
 }
 
 static unsigned record_wait_seconds(uint32_t stamp, int64_t at, movement_kind_t kind)
@@ -826,7 +850,7 @@ void app_main(void)
             movement_idle_update(&idle, now);
         }
         if (idle.screen == MOVEMENT_SCREEN_OFF && transfer_keeps_screen_on()) {
-            // Leave the connection details readable until the hotspot timeout.
+            // Keep the connection readable and keep polling the active portal.
             idle.screen = MOVEMENT_SCREEN_DIM;
         }
         if (idle.screen == MOVEMENT_SCREEN_OFF) {

@@ -46,8 +46,8 @@ The lines compare the counts logged on the device. NHS guidance gives no fixed n
 
 ## Power saving and wake
 
-- Wi-Fi starts briefly if the device needs the time at startup, you retry phone sync, or you open backup. The time-only hotspot turns off after syncing or after 60 seconds. The backup hotspot turns off after a file transfer or after two minutes. Hold OK for about 0.5 seconds and release it to close either hotspot. Holding for 1.5 seconds closes it and takes you home. Bluetooth stays off.
-- After about 20 seconds of inactivity the backlight dims. After about 45 seconds the display turns off. The app pauses screen refresh and battery polling while the clock keeps running. The battery icon and percentage appear in the upper-right corner of every screen. The indicator shows `--` while the reading is unavailable and updates when a valid reading comes in.
+- Wi-Fi starts if the device needs the time at startup, you retry phone sync, or you open Data Management. The time-only hotspot turns off after syncing or after 60 seconds. The data management hotspot stays on until you leave that screen. Bluetooth stays off.
+- After about 20 seconds of inactivity the backlight dims. After about 45 seconds the display turns off. When a hotspot is active, the backlight stays dimmed. The app pauses screen refresh and battery polling while the clock keeps running. The battery icon and percentage appear in the upper-right corner of every screen. The indicator shows `--` while the reading is unavailable and updates when a valid reading comes in.
 - Press any right-side function button to return to the previous screen. The wake press only turns the display on. Once the screen is on, press Up to log a fetal movement or Down to log a contraction.
 - The left button controls hardware power. Hold it for about half a second to turn the device on or about two seconds to turn it off. [Hardware specifications](docs/hardware-design/specifications.md)
 
@@ -59,11 +59,13 @@ When you turn the device back on with the hardware power button, it opens a pass
 2. Opening the sign-in page automatically sends the phone's current local date and time. The device closes the hotspot and returns to the home screen after syncing. If the page does not open, stay connected and visit `http://192.168.4.1` in your browser.
 3. If the hotspot times out, hold Up on the home screen to retry. You can also press OK to set the time manually.
 
-## Export and import
+## Manage records from a phone
 
-1. Hold OK on Home and choose Export and import. The device shows the temporary hotspot name. It accepts one connection at a time without a password.
-2. Connect from a phone or computer and open the sign-in page, or open the address on the device. If prompted, stay connected to the hotspot. This page also syncs the clock when the device needs the time.
-3. Download the backup to save a .tdbak file containing both types of records, their timestamps, and strength marks. To import, choose a backup and send it to the device. Its display shows the number of new entries. Press OK to confirm, or hold OK for about 0.5 seconds and release it to cancel.
+1. Hold OK on Home, select Data Management and press OK. On your phone, join the Wi-Fi hotspot shown on the device. It accepts one connection at a time without a password.
+2. Open the sign-in page or visit `http://192.168.4.1` in the phone's browser. If prompted, stay connected to the hotspot. The page also syncs the clock when the device needs the time.
+3. Record Details lists fetal movements and contractions newest first. Filter by date or type. Each row shows its number within that day and type, and its Strong mark if present.
+4. Switch to Import and Export on the web page. Select Download backup to save a `.tdbak` file. To import, choose a backup and select Check backup. Review the number of new entries and confirm or cancel on the web page.
+5. You can continue using the page after each operation. Hold OK on the device for about 0.5 seconds and release it to close the hotspot and return to the menu. Hold for 1.5 seconds to go straight home. Leaving before confirming an import cancels it.
 
 The new firmware reads old backups as fetal movement records. Import keeps existing entries. When timestamps, types, and strength marks match, the merge keeps the larger occurrence count. Reimporting the same backup leaves the count unchanged. The device reports when an import would exceed 4,096 entries. Files transfer directly through the device hotspot.
 
@@ -92,5 +94,5 @@ cd passport-yd
 - Open Today's Statistics from the menu and switch between the full day and the last 60 minutes. Check both chart series, the fetal movement peak and the contraction record interval. Press OK for details and test filtering, pagination and the return path.
 - Open Seven-Day Trend, select dates and move by a week. Check that the selected day's counts and details match. Check Chinese labels, the battery, time and page number in both themes.
 - Change brightness and recording tone, then leave Settings and restart to verify the saved values. Check clock editing and the clear confirmation screen in Settings.
-- Export a mixed backup, undo the latest record, then restore the backup. Verify its type and strength and reimport the same backup to check duplicate handling. Import a legacy fetal movement backup to verify compatibility.
-- Verify phone clock sync, hotspot shutdown after transfer and current draw with the screen on, dimmed and off.
+- Check the date filter, type filter and pagination on the phone. Export a mixed backup, leave Data Management, undo the latest entry, then open the page again and check the backup. Test cancelling and confirming the import. Verify the restored numbering, type and strength, reimport the same backup to check duplicate handling, and import a legacy fetal movement backup.
+- Verify that the hotspot stays connected after both import and export, still accepts transfers after two minutes, and turns off when you leave Data Management. Check phone clock sync and current draw with the screen on, dimmed and off.

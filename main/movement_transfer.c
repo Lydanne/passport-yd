@@ -1,6 +1,7 @@
 #include "movement_transfer.h"
 
 #include <fcntl.h>
+#include <inttypes.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,6 +13,7 @@
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_netif.h"
+#include "esp_random.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "esp_wifi_default.h"
@@ -21,7 +23,6 @@
 #include "nvs_flash.h"
 
 #define SECOND_US INT64_C(1000000)
-#define BACKUP_SESSION_US (120 * SECOND_US)
 #define CLOCK_SESSION_US (60 * SECOND_US)
 #define RESPONSE_GRACE_US (2 * SECOND_US)
 
@@ -36,7 +37,8 @@ static const char use_device_page[] = "请从设备网页发起操作"; // glyph
 static const char invalid_size[] = "备份文件大小不正确"; // glyph-check: ignore
 static const char incomplete_file[] = "文件未收完整，请重试"; // glyph-check: ignore
 static const char invalid_file[] = "备份格式有误或文件已损坏"; // glyph-check: ignore
-static const char upload_received[] = "备份已接收，请在设备上确认导入"; // glyph-check: ignore
+static const char import_pending[] = "请先完成当前导入"; // glyph-check: ignore
+static const char invalid_import_action[] = "导入请求无效，请刷新页面"; // glyph-check: ignore
 static const char invalid_clock[] = "手机时间无效，请检查日期和时间"; // glyph-check: ignore
 static const char clock_received[] = "已发送手机时间，请查看设备屏幕"; // glyph-check: ignore
 
@@ -47,9 +49,13 @@ static uint32_t s_portal_address;
 static bool s_network_initialized, s_event_loop_ready, s_wifi_initialized, s_wifi_running;
 static atomic_bool s_accepting, s_needs_clock, s_clock_pending;
 static atomic_int s_event;
-// These fields are immutable while serving, or published once with s_event.
+static atomic_int s_import_status;
+static atomic_uint s_import_count;
+// The HTTP task issues a ticket for each staged file to reject a stale confirmation.
+static uint32_t s_import_ticket;
 static const movement_log_t *s_log;
-static int64_t s_deadline, s_finished_at;
+static int64_t s_clock_deadline, s_clock_finished_at;
+// Ownership passes to the app with MOVEMENT_TRANSFER_UPLOADED.
 static movement_record_t *s_upload;
 static unsigned s_upload_count;
 // The HTTP task publishes this once per session using s_clock_pending.
@@ -57,8 +63,9 @@ static movement_clock_sample_t s_phone_clock;
 
 static bool accepting_requests(void)
 {
-    return atomic_load(&s_accepting) && atomic_load(&s_event) == MOVEMENT_TRANSFER_ACTIVE &&
-           esp_timer_get_time() < s_deadline;
+    return atomic_load(&s_accepting) &&
+           (s_log || (atomic_load(&s_event) == MOVEMENT_TRANSFER_ACTIVE &&
+                      esp_timer_get_time() < s_clock_deadline));
 }
 
 static esp_err_t reply_error(httpd_req_t *request, const char *status, const char *message)
@@ -115,10 +122,19 @@ static bool receive_body(httpd_req_t *request, char *data, size_t size)
     return true;
 }
 
-static void finish_transfer(movement_transfer_event_t event)
+static bool check_file_request(httpd_req_t *request)
 {
-    s_finished_at = esp_timer_get_time();
-    atomic_store(&s_event, event);
+    if (!check_request(request)) {
+        return false;
+    }
+    // Hold new file operations until the app releases the staged upload.
+    movement_import_status_t status = atomic_load(&s_import_status);
+    if (status == MOVEMENT_IMPORT_CHECKING || status == MOVEMENT_IMPORT_READY ||
+        status == MOVEMENT_IMPORT_SAVING || status == MOVEMENT_IMPORT_CANCELLING) {
+        reply_error(request, "409 Conflict", import_pending);
+        return false;
+    }
+    return true;
 }
 
 static esp_err_t redirect_to_portal(httpd_req_t *request)
@@ -164,9 +180,62 @@ static esp_err_t serve_session(httpd_req_t *request)
     return httpd_resp_sendstr(request, body);
 }
 
-static esp_err_t export_backup(httpd_req_t *request)
+static esp_err_t serve_records(httpd_req_t *request)
 {
     if (!check_request(request)) {
+        return ESP_FAIL;
+    }
+    // HTTP handlers are serialized. A confirmation can only start a write
+    // before or after this handler, and the app marks it SAVING before writing.
+    if (atomic_load(&s_import_status) == MOVEMENT_IMPORT_SAVING) {
+        return reply_error(request, "409 Conflict", import_pending);
+    }
+
+    httpd_resp_set_type(request, "application/json");
+    char chunk[512] = "[";
+    size_t used = 1;
+    for (unsigned offset = 0; offset < s_log->count; ++offset) {
+        if (sizeof(chunk) - used < sizeof(",[4294967295,255]")) {
+            esp_err_t error = httpd_resp_send_chunk(request, chunk, used);
+            if (error != ESP_OK) {
+                return error;
+            }
+            used = 0;
+        }
+        movement_record_t record = movement_log_record(s_log, offset);
+        used += snprintf(chunk + used, sizeof(chunk) - used, "%s[%" PRIu32 ",%u]",
+                         offset ? "," : "", record.stamp, (unsigned)record.flags);
+    }
+    chunk[used++] = ']';
+    esp_err_t error = httpd_resp_send_chunk(request, chunk, used);
+    return error == ESP_OK ? httpd_resp_send_chunk(request, NULL, 0) : error;
+}
+
+static esp_err_t send_import_status(httpd_req_t *request)
+{
+    static const char *const names[] = {
+        [MOVEMENT_IMPORT_IDLE] = "idle", [MOVEMENT_IMPORT_CHECKING] = "checking",
+        [MOVEMENT_IMPORT_READY] = "ready", [MOVEMENT_IMPORT_SAVING] = "saving",
+        [MOVEMENT_IMPORT_CANCELLING] = "cancelling", [MOVEMENT_IMPORT_SAVED] = "saved",
+        [MOVEMENT_IMPORT_NO_CHANGES] = "no_changes", [MOVEMENT_IMPORT_FULL] = "full",
+        [MOVEMENT_IMPORT_FAILED] = "failed", [MOVEMENT_IMPORT_CANCELLED] = "cancelled",
+    };
+    movement_import_status_t status = atomic_load(&s_import_status);
+    char body[80];
+    snprintf(body, sizeof(body), "{\"ticket\":%" PRIu32 ",\"state\":\"%s\",\"count\":%u}",
+             s_import_ticket, names[status], atomic_load(&s_import_count));
+    httpd_resp_set_type(request, "application/json");
+    return httpd_resp_sendstr(request, body);
+}
+
+static esp_err_t serve_import_status(httpd_req_t *request)
+{
+    return check_request(request) ? send_import_status(request) : ESP_FAIL;
+}
+
+static esp_err_t export_backup(httpd_req_t *request)
+{
+    if (!check_file_request(request)) {
         return ESP_FAIL;
     }
     size_t size = movement_backup_size(s_log);
@@ -183,14 +252,14 @@ static esp_err_t export_backup(httpd_req_t *request)
     esp_err_t error = httpd_resp_send(request, (const char *)data, size);
     free(data);
     if (error == ESP_OK) {
-        finish_transfer(MOVEMENT_TRANSFER_EXPORTED);
+        atomic_store(&s_event, MOVEMENT_TRANSFER_EXPORTED);
     }
     return error;
 }
 
 static esp_err_t import_backup(httpd_req_t *request)
 {
-    if (!check_request(request)) {
+    if (!check_file_request(request)) {
         return ESP_FAIL;
     }
     size_t size = request->content_len;
@@ -224,9 +293,43 @@ static esp_err_t import_backup(httpd_req_t *request)
 
     s_upload = records;
     s_upload_count = count;
-    finish_transfer(MOVEMENT_TRANSFER_UPLOADED);
-    httpd_resp_set_type(request, "text/plain; charset=utf-8");
-    return httpd_resp_sendstr(request, upload_received);
+    if (atomic_load(&s_import_status) == MOVEMENT_IMPORT_IDLE) {
+        s_import_ticket += esp_random();
+    }
+    ++s_import_ticket;
+    movement_transfer_set_import_status(MOVEMENT_IMPORT_CHECKING, 0);
+    atomic_store(&s_event, MOVEMENT_TRANSFER_UPLOADED);
+    return send_import_status(request);
+}
+
+static esp_err_t act_on_import(httpd_req_t *request)
+{
+    if (!check_request(request)) {
+        return ESP_FAIL;
+    }
+    char action[sizeof("c4294967295")];
+    char ticket[sizeof("4294967295")];
+    size_t size = request->content_len;
+    if (size < 2 || size >= sizeof(action) || !receive_body(request, action, size)) {
+        return reply_error(request, "400 Bad Request", invalid_import_action);
+    }
+    action[size] = '\0';
+    snprintf(ticket, sizeof(ticket), "%" PRIu32, s_import_ticket);
+    if ((action[0] != 's' && action[0] != 'c') || size != strlen(ticket) + 1 ||
+        memcmp(action + 1, ticket, size - 1) != 0) {
+        return reply_error(request, "409 Conflict", invalid_import_action);
+    }
+    if (!accepting_requests()) {
+        return reply_error(request, "409 Conflict", closed_transfer);
+    }
+
+    // Repeated actions on the same ticket just report its current state.
+    if (atomic_load(&s_import_status) == MOVEMENT_IMPORT_READY) {
+        bool save = action[0] == 's';
+        atomic_store(&s_import_status, save ? MOVEMENT_IMPORT_SAVING : MOVEMENT_IMPORT_CANCELLING);
+        atomic_store(&s_event, save ? MOVEMENT_TRANSFER_IMPORT_CONFIRMED : MOVEMENT_TRANSFER_IMPORT_CANCELLED);
+    }
+    return send_import_status(request);
 }
 
 static esp_err_t receive_clock(httpd_req_t *request)
@@ -252,7 +355,8 @@ static esp_err_t receive_clock(httpd_req_t *request)
     atomic_store(&s_needs_clock, false);
     atomic_store(&s_clock_pending, true);
     if (!s_log) {
-        finish_transfer(MOVEMENT_TRANSFER_CLOCK_RECEIVED);
+        s_clock_finished_at = esp_timer_get_time();
+        atomic_store(&s_event, MOVEMENT_TRANSFER_CLOCK_RECEIVED);
     }
     httpd_resp_set_type(request, "text/plain; charset=utf-8");
     return httpd_resp_sendstr(request, clock_received);
@@ -264,11 +368,14 @@ static esp_err_t start_server(void)
         {.uri = "/", .method = HTTP_GET, .handler = serve_page},
         {.uri = "/session", .method = HTTP_GET, .handler = serve_session},
         {.uri = "/clock", .method = HTTP_POST, .handler = receive_clock},
-        // Register file operations only when backup was opened on the device.
+        // Register data routes only when management was opened on the device.
+        {.uri = "/records", .method = HTTP_GET, .handler = serve_records},
         {.uri = "/backup", .method = HTTP_GET, .handler = export_backup},
         {.uri = "/restore", .method = HTTP_POST, .handler = import_backup},
+        {.uri = "/restore", .method = HTTP_GET, .handler = serve_import_status},
+        {.uri = "/restore/action", .method = HTTP_POST, .handler = act_on_import},
     };
-    const size_t route_count = sizeof(routes) / sizeof(routes[0]) - (s_log ? 0 : 2);
+    const size_t route_count = s_log ? sizeof(routes) / sizeof(routes[0]) : 3;
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.max_uri_handlers = route_count;
     config.max_open_sockets = 4;
@@ -417,9 +524,10 @@ esp_err_t movement_transfer_start(const movement_log_t *log, bool needs_clock,
     }
 
     s_log = log;
-    s_deadline = esp_timer_get_time() + (log ? BACKUP_SESSION_US : CLOCK_SESSION_US);
+    s_clock_deadline = esp_timer_get_time() + CLOCK_SESSION_US;
     atomic_store(&s_event, MOVEMENT_TRANSFER_ACTIVE);
     atomic_store(&s_needs_clock, needs_clock);
+    movement_transfer_set_import_status(MOVEMENT_IMPORT_IDLE, 0);
     atomic_store(&s_accepting, true);
     error = start_server();
     if (error != ESP_OK) {
@@ -435,13 +543,18 @@ esp_err_t movement_transfer_start(const movement_log_t *log, bool needs_clock,
 
 movement_transfer_event_t movement_transfer_poll(int64_t now, unsigned *seconds_left)
 {
-    movement_transfer_event_t event = atomic_load(&s_event);
-    // Let the browser receive the response before stopping the AP.
-    if (event != MOVEMENT_TRANSFER_ACTIVE) {
+    if (s_log) {
+        poll_portal_dns();
         *seconds_left = 0;
-        return now >= s_finished_at + RESPONSE_GRACE_US ? event : MOVEMENT_TRANSFER_ACTIVE;
+        return atomic_exchange(&s_event, MOVEMENT_TRANSFER_ACTIVE);
     }
-    int64_t remaining = s_deadline - now;
+    movement_transfer_event_t event = atomic_load(&s_event);
+    // Let the browser receive the response before stopping the clock-only AP.
+    if (event == MOVEMENT_TRANSFER_CLOCK_RECEIVED) {
+        *seconds_left = 0;
+        return now >= s_clock_finished_at + RESPONSE_GRACE_US ? event : MOVEMENT_TRANSFER_ACTIVE;
+    }
+    int64_t remaining = s_clock_deadline - now;
     if (remaining <= 0) {
         *seconds_left = 0;
         return MOVEMENT_TRANSFER_EXPIRED;
@@ -460,7 +573,22 @@ bool movement_transfer_take_clock(movement_clock_sample_t *sample)
     return true;
 }
 
-esp_err_t movement_transfer_stop(movement_record_t **records, unsigned *count)
+movement_record_t *movement_transfer_take_upload(unsigned *count)
+{
+    movement_record_t *records = s_upload;
+    *count = s_upload_count;
+    s_upload = NULL;
+    s_upload_count = 0;
+    return records;
+}
+
+void movement_transfer_set_import_status(movement_import_status_t status, unsigned count)
+{
+    atomic_store(&s_import_count, count);
+    atomic_store(&s_import_status, status);
+}
+
+esp_err_t movement_transfer_stop(void)
 {
     atomic_store(&s_accepting, false);
     if (s_dns_socket >= 0) {
@@ -497,12 +625,7 @@ esp_err_t movement_transfer_stop(movement_record_t **records, unsigned *count)
         esp_netif_destroy_default_wifi(s_ap);
         s_ap = NULL;
     }
-    if (records) {
-        *records = s_upload;
-        *count = s_upload_count;
-    } else {
-        free(s_upload);
-    }
+    free(s_upload);
     atomic_store(&s_clock_pending, false);
     s_upload = NULL;
     s_upload_count = 0;

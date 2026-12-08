@@ -558,52 +558,51 @@ static void draw_week(const movement_view_t *view)
 
 static void draw_backup(const movement_view_t *view)
 {
-    heading(view->phone_clock ? "手机校时" : "记录备份", view->battery);
-    switch (view->backup) {
-    case MOVEMENT_BACKUP_ONLINE: {
+    heading(view->phone_clock ? "手机校时" : "数据管理", view->battery);
+    bool show_connection = view->backup_ssid[0] && view->backup != MOVEMENT_BACKUP_CLOSING;
+    if (show_connection) {
         box(16, 79, 208, 99, 10, ROSE);
         LEFT(27, 87, 186, MUTED, "热点名称");
         LEFT(27, 110, 186, INK, "%s", view->backup_ssid);
         LEFT(27, 141, 186, MUTED, "连接无需密码");
         LEFT(18, 189, 204, MUTED, "网页未弹出时打开");
         LEFT(18, 212, 204, INK, "http://" MOVEMENT_TRANSFER_HOST);
-        if (view->backup_seconds) {
-            LEFT(18, 239, 204, MUTED, "热点剩余 %u 秒", view->backup_seconds);
-        } else {
-            LEFT(18, 239, 204, MUTED, "正在结束传输");
+    }
+    int status_y = show_connection ? 239 : 108;
+    switch (view->backup) {
+    case MOVEMENT_BACKUP_ONLINE:
+        if (view->phone_clock) {
+            if (view->backup_seconds) {
+                LEFT(18, 239, 204, MUTED, "热点剩余 %u 秒", view->backup_seconds);
+            } else {
+                LEFT(18, 239, 204, MUTED, "正在结束传输");
+            }
         }
         footer(view->phone_clock ? "中键手动校时" : NULL);
         return;
-    }
     case MOVEMENT_BACKUP_CONFIRM:
-        box(16, 89, 208, 93, 10, ROSE);
-        CENTER(18, 106, 204, INK, "可导入 %u 笔", view->backup_count);
-        CENTER(18, 139, 204, MUTED, "保留已有记录");
-        action("中键确认导入", true, true);
-        return;
+        CENTER(18, status_y, 204, MUTED, "请在手机网页确认");
+        break;
     case MOVEMENT_BACKUP_SAVED:
-        CENTER(18, 108, 204, ACCENT, "已导入 %u 笔", view->backup_count);
+        CENTER(18, status_y, 204, ACCENT, "已导入 %u 笔", view->backup_count);
         break;
     case MOVEMENT_BACKUP_CLOSING:
         CENTER(18, 108, 204, MUTED, "正在关闭热点");
         return;
     case MOVEMENT_BACKUP_SAVING:
-        CENTER(18, 108, 204, MUTED, "正在保存记录");
-        return;
+        CENTER(18, status_y, 204, MUTED, "正在保存记录");
+        break;
     case MOVEMENT_BACKUP_SENT:
-        CENTER(18, 108, 204, ACCENT, "备份已发送");
+        CENTER(18, status_y, 204, ACCENT, "备份已发送");
         break;
     case MOVEMENT_BACKUP_NO_CHANGES:
-        CENTER(18, 108, 204, MUTED, "没有新的记录");
+        CENTER(18, status_y, 204, MUTED, "没有新的记录");
         break;
     case MOVEMENT_BACKUP_FULL:
-        CENTER(18, 108, 204, ACCENT, "空间不足，未导入");
-        break;
-    case MOVEMENT_BACKUP_TIMEOUT:
-        CENTER(18, 108, 204, MUTED, "热点已超时关闭");
+        CENTER(18, status_y, 204, ACCENT, "空间不足，未导入");
         break;
     case MOVEMENT_BACKUP_FAILED:
-        CENTER(18, 108, 204, ACCENT, view->phone_clock ? "校时失败" : "备份操作失败");
+        CENTER(18, status_y, 204, ACCENT, view->phone_clock ? "校时失败" : "备份操作失败");
         break;
     case MOVEMENT_BACKUP_CANCELLED:
         break;
@@ -657,7 +656,7 @@ static void draw_menu(const movement_view_t *view)
         [MOVEMENT_MENU_UNDO] = "撤销上次记录",
         [MOVEMENT_MENU_TODAY] = "今日统计",
         [MOVEMENT_MENU_WEEK] = "7日趋势",
-        [MOVEMENT_MENU_BACKUP] = "导出与导入",
+        [MOVEMENT_MENU_BACKUP] = "数据管理",
         [MOVEMENT_MENU_SETTINGS] = "设置",
     };
     heading("菜单", view->battery);
