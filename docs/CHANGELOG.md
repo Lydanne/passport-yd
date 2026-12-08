@@ -12,6 +12,12 @@
 
 ## Unreleased
 
+## v0.2.0-yunji - 2026-12-08
+
+- Added Data Management to the device menu. On the phone page, browse fetal movements and contractions together and filter by date or type. Each entry shows its number for that day and type, and its Strong mark when present.
+- Download backups from the phone page. To import, preview the number of new entries, then confirm or cancel on the page. The record list refreshes after the import.
+- Continue using Data Management after an import or export. Hold OK on the device to leave the page and close its hotspot.
+
 ## v0.1.0-yunji - 2026-12-07
 
 - Released Yunji for FoloToy AI Passport. Press Up on Home to log fetal movement or Down to log a contraction. Holding the corresponding button marks the entry Strong. Home shows counts for today and the past 60 minutes, plus the latest time for each type.
