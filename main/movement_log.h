@@ -14,6 +14,7 @@ enum {
     MOVEMENT_WEEK_DAYS = 7,
     MOVEMENT_CAPACITY = 4096,
     MOVEMENT_HISTORY_ROWS = 5,
+    MOVEMENT_WEB_HISTORY_ROWS = 8,
     MOVEMENT_RECENT_BINS = 6,
     MOVEMENT_REFERENCE_LOOKBACK_DAYS = 14,
 };
@@ -123,7 +124,7 @@ unsigned movement_record_wait_elapsed(int64_t elapsed_us);
 unsigned movement_log_record_wait(const movement_log_t *log, uint32_t now, movement_kind_t kind);
 
 typedef struct {
-    unsigned today[MOVEMENT_KIND_COUNT], recent_hour[MOVEMENT_KIND_COUNT];
+    unsigned today[MOVEMENT_KIND_COUNT], yesterday[MOVEMENT_KIND_COUNT], recent_hour[MOVEMENT_KIND_COUNT];
     movement_record_t latest[MOVEMENT_KIND_COUNT];
     bool has_latest[MOVEMENT_KIND_COUNT];
 } movement_home_stats_t;
@@ -135,7 +136,8 @@ typedef struct {
 typedef struct {
     unsigned bins[MOVEMENT_KIND_COUNT][MOVEMENT_HOURS_PER_DAY];
     unsigned total[MOVEMENT_KIND_COUNT];
-    unsigned fetal_peak;
+    unsigned fetal_peak, fetal_peak_bin;
+    uint32_t first[MOVEMENT_KIND_COUNT], last[MOVEMENT_KIND_COUNT];
     uint32_t contraction_interval;
     bool has_interval;
 } movement_stats_t;
@@ -149,9 +151,9 @@ typedef enum {
 } movement_filter_t;
 
 typedef struct {
-    movement_record_t records[MOVEMENT_HISTORY_ROWS];
-    uint32_t sequences[MOVEMENT_HISTORY_ROWS];
-    unsigned ordinal[MOVEMENT_HISTORY_ROWS]; // One-based within the record's day and type.
+    movement_record_t records[MOVEMENT_WEB_HISTORY_ROWS];
+    uint32_t sequences[MOVEMENT_WEB_HISTORY_ROWS];
+    unsigned ordinal[MOVEMENT_WEB_HISTORY_ROWS]; // One-based within the record's day and type.
     unsigned page, total, count;
 } movement_history_t;
 
@@ -161,7 +163,10 @@ movement_home_stats_t movement_home_stats(const movement_log_t *log, uint32_t no
 movement_stats_t movement_range_stats(const movement_log_t *log, movement_range_t range, unsigned bin_seconds);
 movement_hour_reference_t movement_today_hour_reference(const movement_log_t *log, uint32_t now);
 bool movement_date_bounds(const movement_log_t *log, int *oldest, int *newest);
+bool movement_adjacent_day(const movement_log_t *log, int day, bool forward, int *next);
 movement_history_t movement_history(const movement_log_t *log, movement_range_t range,
                                     movement_filter_t filter, unsigned page);
+movement_history_t movement_web_history(const movement_log_t *log, movement_range_t range,
+                                        movement_filter_t filter, unsigned page);
 unsigned movement_heart_history(const movement_log_t *log, bool pending_only, unsigned offset,
                                 movement_record_t *entries, unsigned limit, unsigned *total);

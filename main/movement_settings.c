@@ -61,6 +61,7 @@ bool movement_settings_arrow(movement_settings_editor_t *editor, movement_settin
             MOVEMENT_HEART_COVERAGE_SECONDS_MIN, MOVEMENT_HEART_COVERAGE_SECONDS_MAX, direction * reference_step);
         break;
     case MOVEMENT_SETTING_CLOCK:
+    case MOVEMENT_SETTING_SAVE:
     case MOVEMENT_SETTING_CLEAR:
     case MOVEMENT_SETTING_HEART_SAVE:
     case MOVEMENT_SETTING_HEART_CLEAR:
@@ -83,8 +84,8 @@ movement_setting_action_t movement_settings_confirm(movement_settings_editor_t *
     if (editor->field == MOVEMENT_SETTING_CLOCK) {
         return MOVEMENT_SETTINGS_OPEN_CLOCK;
     }
-    if (editor->field == MOVEMENT_SETTING_HEART_SAVE) {
-        return MOVEMENT_SETTINGS_SAVE_HEART;
+    if (editor->field == MOVEMENT_SETTING_SAVE || editor->field == MOVEMENT_SETTING_HEART_SAVE) {
+        return MOVEMENT_SETTINGS_SAVE;
     }
     if (editor->field == MOVEMENT_SETTING_CLEAR || editor->field == MOVEMENT_SETTING_HEART_CLEAR) {
         return MOVEMENT_SETTINGS_OPEN_CLEAR;

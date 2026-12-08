@@ -15,6 +15,7 @@
 
 typedef uint32_t nvs_handle_t;
 typedef int nvs_type_t;
+typedef int nvs_open_mode_t;
 typedef struct mock_nvs_iterator *nvs_iterator_t;
 typedef struct { char key[16]; } nvs_entry_info_t;
 

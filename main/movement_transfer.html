@@ -93,12 +93,12 @@
             <option value="1">宫缩</option>
           </select>
         </label>
-        <label>日期<input id="date" type="date"></label>
+        <label>日期<input id="date" type="date" min="2020-01-01" max="2099-12-31"></label>
       </div>
       <div class="record-info">
         <p id="record-status" class="meta" role="status">正在读取记录…</p>
         <button id="clear-date" class="secondary" type="button" hidden>清除日期</button>
-        <button id="retry-records" class="secondary" type="button" hidden>重新读取</button>
+        <button id="refresh-records" class="secondary" type="button">刷新</button>
       </div>
       <form id="record-editor" hidden>
         <label for="record-time">记录时间</label>
@@ -120,12 +120,14 @@
       <section aria-labelledby="export-heading">
         <h2 id="export-heading">导出备份</h2>
         <a class="button" href="/backup" download>下载备份</a>
-        <a class="button secondary" href="/backup/td" download>下载 TD 兼容胎心备份</a>
+        <a class="button secondary" href="/backup/td/full" download>导出到胎动助手</a>
+        <p class="hint">用于支持拆分备份的新版胎动助手，包含胎动明细和胎心记录。宫缩和「较强」标记请用孕记备份保留。</p>
+        <a class="button secondary" href="/backup/td" download>下载 TD v0.8 胎心备份</a>
       </section>
       <section aria-labelledby="import-heading">
         <h2 id="import-heading">导入备份</h2>
         <div id="import-picker">
-          <p class="hint">选择 .tdbak 文件，确认后合并到已有记录。</p>
+          <p class="hint">选择孕记或胎动助手导出的 .tdbak 文件，检查后确认合并。</p>
           <label for="file">备份文件</label>
           <input id="file" type="file" accept=".tdbak,application/octet-stream" disabled>
           <button id="upload" type="button" disabled>检查备份</button>
@@ -155,14 +157,16 @@
     const retryImportStatus = select('retry-import-status');
     const transferHeaders = { 'X-Passport-Transfer': '1' };
     const pendingStates = ['checking', 'saving', 'cancelling'];
-    const recordsPerPage = 8;
     const epoch = Date.UTC(2020, 0, 1);
     let records = [];
     let page = 0;
+    let total = 0;
+    let recordsPerPage = 8;
     let recordRequestSequence = 0;
     let recordChangePending = false;
     let editingRecord;
     let importStatus = { state: 'idle' };
+    let importRequestSequence = 0;
     let importRequestPending = false;
     let pollTimer;
 
@@ -185,22 +189,11 @@
     }
 
     function formatRecords(entries, revision) {
-      // The device sends newest saved entries first, including tied timestamps.
-      const sorted = entries.sort((left, right) => right[0] - left[0]);
-      const ordinals = new Map();
-      const result = [];
-      for (let index = sorted.length - 1; index >= 0; index--) {
-        const [stamp, flags, bpm, sequence] = sorted[index];
+      return entries.map(([stamp, flags, bpm, sequence, ordinal]) => {
         // The device stores local civil time. Preserve it across phone time zones.
         const timestamp = new Date(epoch + stamp * 1000).toISOString().slice(0, 19);
-        const day = timestamp.slice(0, 10);
-        const recordKind = flags & 1;
-        const key = day + '/' + recordKind;
-        const ordinal = (ordinals.get(key) || 0) + 1;
-        ordinals.set(key, ordinal);
-        result.push({ timestamp, day, recordKind, ordinal, bpm, sequence, revision, strong: (flags & 2) !== 0 });
-      }
-      return result.reverse();
+        return { timestamp, recordKind: flags & 1, ordinal, bpm, sequence, revision, strong: (flags & 2) !== 0 };
+      });
     }
 
     function recordRow(record) {
@@ -243,19 +236,10 @@
     }
 
     function renderRecords() {
-      const selectedKind = kind.value;
-      const selectedDate = date.value;
-      const visible = records.filter(record =>
-        (selectedKind === 'all' || record.recordKind === Number(selectedKind)) &&
-        (!selectedDate || record.day === selectedDate)
-      );
-      const pages = Math.max(1, Math.ceil(visible.length / recordsPerPage));
-      page = Math.min(page, pages - 1);
-      const start = page * recordsPerPage;
-      select('records').replaceChildren(...visible.slice(start, start + recordsPerPage).map(recordRow));
-      recordStatus.textContent = visible.length ? '共 ' + visible.length + ' 笔' :
-        (records.length ? '没有符合条件的记录' : '暂无记录');
-      select('clear-date').hidden = !selectedDate;
+      const pages = Math.max(1, Math.ceil(total / recordsPerPage));
+      select('records').replaceChildren(...records.map(recordRow));
+      recordStatus.textContent = total ? '共 ' + total + ' 笔' : '没有符合条件的记录';
+      select('clear-date').hidden = !date.value;
       select('pager').hidden = pages === 1;
       select('page-number').textContent = (page + 1) + ' / ' + pages;
       previous.disabled = page === 0;
@@ -264,18 +248,33 @@
 
     async function loadRecords() {
       const sequence = ++recordRequestSequence;
-      const retry = select('retry-records');
-      retry.hidden = true;
+      closeRecordEditor();
+      records = [];
+      select('records').replaceChildren();
+      select('clear-date').hidden = !date.value;
+      previous.disabled = next.disabled = true;
+      const query = new URLSearchParams({ page });
+      if (kind.value !== 'all') query.set('kind', Number(kind.value) + 1);
+      if (date.value) {
+        if (!date.validity.valid) {
+          recordStatus.textContent = '请选择 2020 至 2099 年的日期';
+          return;
+        }
+        query.set('day', (Date.parse(date.value + 'T00:00:00Z') - epoch) / 86400000);
+      }
+      recordStatus.textContent = '正在读取记录…';
       try {
-        const response = await request('/records');
-        const entries = await response.json();
+        const response = await request('/records?' + query);
+        const data = await response.json();
         if (sequence !== recordRequestSequence) return;
-        records = formatRecords(entries, response.headers.get('X-Passport-Revision'));
+        page = data.page;
+        total = data.total;
+        recordsPerPage = data.pageSize;
+        records = formatRecords(data.entries, response.headers.get('X-Passport-Revision'));
         renderRecords();
       } catch (error) {
         if (sequence !== recordRequestSequence) return;
         recordStatus.textContent = error.message || '读取记录失败';
-        retry.hidden = false;
       }
     }
 
@@ -311,13 +310,15 @@
     }
 
     function changeFilter() {
+      closeRecordEditor();
       page = 0;
-      renderRecords();
+      loadRecords();
     }
 
     function changePage(change) {
+      closeRecordEditor();
       page += change;
-      renderRecords();
+      loadRecords();
       recordStatus.scrollIntoView({ block: 'nearest' });
     }
 
@@ -344,6 +345,7 @@
         cancelling: '正在取消…',
         saved: '已合并 ' + count + ' 笔。',
         no_changes: '没有新的记录。',
+        invalid: '备份格式有误或文件已损坏。',
         full: '设备存储空间不足。',
         failed: '导入失败，请查看设备。',
         cancelled: '已取消导入。',
@@ -358,16 +360,24 @@
     }
 
     async function refreshImport() {
+      const sequence = ++importRequestSequence;
+      retryImportStatus.hidden = true;
       try {
         const response = await request('/restore');
-        showImportStatus(await response.json());
+        const status = await response.json();
+        if (sequence === importRequestSequence) showImportStatus(status);
       } catch {
+        if (sequence !== importRequestSequence) return;
         importResult.textContent = '未能取得导入状态。请确认手机仍连接设备热点。';
         retryImportStatus.hidden = false;
       }
     }
 
     async function sendImportRequest(url, options, message) {
+      if (importRequestPending) return;
+      ++importRequestSequence;
+      clearTimeout(pollTimer);
+      retryImportStatus.hidden = true;
       importRequestPending = true;
       updateImportControls();
       importResult.textContent = message;
@@ -419,7 +429,7 @@
     select('show-backup').onclick = () => showPanel(false);
     kind.onchange = date.onchange = changeFilter;
     select('clear-date').onclick = () => { date.value = ''; changeFilter(); };
-    select('retry-records').onclick = loadRecords;
+    select('refresh-records').onclick = () => { closeRecordEditor(); loadRecords(); };
     select('discard-record-edit').onclick = closeRecordEditor;
     select('record-editor').onsubmit = event => {
       event.preventDefault();

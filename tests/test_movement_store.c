@@ -1,5 +1,7 @@
 #include "movement_store.h"
+#include "movement_backup_store.h"
 #include "movement_monitor_store.h"
+#include "esp_partition.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "freertos/task.h"
@@ -15,8 +17,8 @@ static uint32_t td_flags[6];
 static const char td_prefixes[] = "mphqie";
 static uint32_t td_stage;
 enum { MONITOR_BLOCK_COUNT = MOVEMENT_CAPACITY / 128, MONITOR_BLOCK_SIZE = 4 + 6 * 128 };
-static uint8_t monitor_blocks[MONITOR_BLOCK_COUNT][MONITOR_BLOCK_SIZE];
-static bool monitor_present[MONITOR_BLOCK_COUNT];
+static uint8_t monitor_blocks[2][MONITOR_BLOCK_COUNT][MONITOR_BLOCK_SIZE];
+static bool monitor_present[2][MONITOR_BLOCK_COUNT];
 static uint32_t monitor_before;
 static bool monitor_migrating, monitor_clearing, fail_monitor_block;
 static uint8_t pending_copy[3 * sizeof(uint32_t)];
@@ -28,6 +30,8 @@ static const char *td_snapshot_key;
 static uint8_t td_snapshot[32];
 static size_t td_snapshot_size;
 static bool td_partition_present, td_import_pending;
+static movement_td_import_t td_import;
+static uint32_t td_namespace_phase, yd_monitor_preference;
 static uint32_t early_monitor[2 * MOVEMENT_LEGACY_HEART_CAPACITY];
 static size_t early_monitor_size;
 static uint64_t flash_records[MOVEMENT_CAPACITY];
@@ -50,6 +54,53 @@ static bool settings_present, fail_settings_write;
 static int writes_before_failure = -1;
 static int erases_before_failure = -1;
 static bool fail_erase_marker, fail_erase_record, fail_commit_after_marker, marker_erased;
+static uint8_t staging_flash[0x40000];
+static const esp_partition_t staging_partition = {.size = sizeof(staging_flash)};
+
+const esp_partition_t *esp_partition_find_first(int type, int subtype, const char *name)
+{
+    assert(type == ESP_PARTITION_TYPE_DATA && subtype == 0x40 && !strcmp(name, "td_staging"));
+    return &staging_partition;
+}
+
+esp_err_t esp_partition_read(const esp_partition_t *partition, size_t offset, void *bytes, size_t size)
+{
+    assert(partition == &staging_partition && offset + size <= partition->size);
+    memcpy(bytes, staging_flash + offset, size);
+    return ESP_OK;
+}
+
+esp_err_t esp_partition_write(const esp_partition_t *partition, size_t offset, const void *bytes, size_t size)
+{
+    assert(partition == &staging_partition && offset + size <= partition->size);
+    const uint8_t *data = bytes;
+    for (size_t i = 0; i < size; ++i) {
+        assert((staging_flash[offset + i] & data[i]) == data[i]);
+        staging_flash[offset + i] = data[i];
+    }
+    return ESP_OK;
+}
+
+esp_err_t esp_partition_erase_range(const esp_partition_t *partition, size_t offset, size_t size)
+{
+    assert(partition == &staging_partition && offset + size <= partition->size && !(offset % 4096) && !(size % 4096));
+    memset(staging_flash + offset, 0xff, size);
+    return ESP_OK;
+}
+
+esp_err_t esp_partition_mmap(const esp_partition_t *partition, size_t offset, size_t size, int mode,
+                            const void **bytes, esp_partition_mmap_handle_t *handle)
+{
+    assert(partition == &staging_partition && offset + size <= partition->size && mode == ESP_PARTITION_MMAP_DATA);
+    *bytes = staging_flash + offset;
+    *handle = 1;
+    return ESP_OK;
+}
+
+void esp_partition_munmap(esp_partition_mmap_handle_t handle)
+{
+    assert(handle == 1);
+}
 
 static struct mock_nvs_iterator {
     unsigned slot;
@@ -82,24 +133,26 @@ esp_err_t nvs_open_from_partition(const char *partition, const char *name, int m
                                   nvs_handle_t *handle)
 {
     if (!strcmp(partition, "heart_data")) {
-        assert(td_partition_present && mode == NVS_READONLY);
+        assert(td_partition_present);
         if (!strcmp(name, "td_recovery")) {
             *handle = 3;
             return ESP_OK;
         }
-        return ESP_ERR_NVS_NOT_FOUND;
+        assert(!strcmp(name, "heart_monitor"));
+        *handle = 4;
+        return ESP_OK;
     }
-    assert(!strcmp(partition, "movement") && mode == NVS_READWRITE);
+    assert(!strcmp(partition, "movement"));
     if (!strcmp(name, "heart_monitor")) {
         *handle = 2;
     } else {
-        assert(!strcmp(name, "journal_v1"));
+        assert(!strcmp(name, "journal_v1") && mode == NVS_READWRITE);
         *handle = 1;
     }
     return ESP_OK;
 }
 
-void nvs_close(nvs_handle_t handle) { assert(handle == 1 || handle == 2 || handle == 3); }
+void nvs_close(nvs_handle_t handle) { assert(handle >= 1 && handle <= 4); }
 
 esp_err_t nvs_get_u64(nvs_handle_t handle, const char *key, uint64_t *value)
 {
@@ -139,7 +192,11 @@ static unsigned monitor_index(const char *key)
 
 esp_err_t nvs_get_u32(nvs_handle_t handle, const char *key, uint32_t *value)
 {
-    if (handle == 2) {
+    if (handle == 4 && (!strcmp(key, "old_namespace") || !strcmp(key, "yd_movement"))) {
+        *value = !strcmp(key, "old_namespace") ? td_namespace_phase : yd_monitor_preference;
+        return *value ? ESP_OK : ESP_ERR_NVS_NOT_FOUND;
+    }
+    if (handle == 2 || handle == 4) {
         if (!strcmp(key, "clear")) {
             *value = monitor_clearing;
             return monitor_clearing ? ESP_OK : ESP_ERR_NVS_NOT_FOUND;
@@ -176,7 +233,11 @@ esp_err_t nvs_get_u32(nvs_handle_t handle, const char *key, uint32_t *value)
 
 esp_err_t nvs_set_u32(nvs_handle_t handle, const char *key, uint32_t value)
 {
-    if (handle == 2) {
+    if (handle == 4 && !strcmp(key, "yd_movement")) {
+        yd_monitor_preference = value;
+        return ESP_OK;
+    }
+    if (handle == 2 || handle == 4) {
         if (!strcmp(key, "clear")) {
             monitor_clearing = value != 0;
         } else {
@@ -203,14 +264,25 @@ esp_err_t nvs_set_u32(nvs_handle_t handle, const char *key, uint32_t value)
 esp_err_t nvs_get_blob(nvs_handle_t handle, const char *key, void *data, size_t *size)
 {
     if (handle == 3) {
-        assert(!data);
         if (!strcmp(key, "backup_import") && td_import_pending) {
-            *size = 20;
+            assert(!data || *size >= sizeof(td_import));
+            *size = sizeof(td_import);
+            if (data) {
+                memcpy(data, &td_import, sizeof(td_import));
+            }
+            return ESP_OK;
+        }
+        if (!strcmp(key, "clear_heart") && td_snapshot_key && !strcmp(td_snapshot_key, "td_clear_heart")) {
+            if (data) {
+                assert(*size >= td_snapshot_size);
+                memcpy(data, td_snapshot, td_snapshot_size);
+            }
+            *size = td_snapshot_size;
             return ESP_OK;
         }
         return ESP_ERR_NVS_NOT_FOUND;
     }
-    if (handle == 2) {
+    if (handle == 2 || handle == 4) {
         if (!strcmp(key, "pending_bundle")) {
             if (!bundle_present) {
                 return ESP_ERR_NVS_NOT_FOUND;
@@ -228,11 +300,11 @@ esp_err_t nvs_get_blob(nvs_handle_t handle, const char *key, void *data, size_t 
             return ESP_OK;
         }
         unsigned index = monitor_index(key);
-        if (!monitor_present[index]) {
+        if (!monitor_present[handle == 4][index]) {
             return ESP_ERR_NVS_NOT_FOUND;
         }
         assert(*size == MONITOR_BLOCK_SIZE);
-        memcpy(data, monitor_blocks[index], *size);
+        memcpy(data, monitor_blocks[handle == 4][index], *size);
         return ESP_OK;
     }
     assert(handle == 1);
@@ -313,7 +385,7 @@ esp_err_t nvs_get_blob(nvs_handle_t handle, const char *key, void *data, size_t 
 
 esp_err_t nvs_set_blob(nvs_handle_t handle, const char *key, const void *data, size_t size)
 {
-    if (handle == 2) {
+    if (handle == 2 || handle == 4) {
         if (!strcmp(key, "pending_bundle")) {
             assert(size == sizeof(pending_bundle));
             memcpy(pending_bundle, data, size);
@@ -334,8 +406,8 @@ esp_err_t nvs_set_blob(nvs_handle_t handle, const char *key, const void *data, s
         }
         unsigned index = monitor_index(key);
         assert(size == MONITOR_BLOCK_SIZE);
-        memcpy(monitor_blocks[index], data, size);
-        monitor_present[index] = true;
+        memcpy(monitor_blocks[handle == 4][index], data, size);
+        monitor_present[handle == 4][index] = true;
         return ESP_OK;
     }
     assert(handle == 1);
@@ -372,7 +444,19 @@ esp_err_t nvs_set_blob(nvs_handle_t handle, const char *key, const void *data, s
 
 esp_err_t nvs_erase_key(nvs_handle_t handle, const char *key)
 {
-    if (handle == 2) {
+    if (handle == 3) {
+        if (!strcmp(key, "backup_import") && td_import_pending) {
+            td_import_pending = false;
+            return ESP_OK;
+        }
+        if (!strcmp(key, "clear_heart") && td_snapshot_key && !strcmp(td_snapshot_key, "td_clear_heart")) {
+            td_snapshot_key = NULL;
+            td_snapshot_size = 0;
+            return ESP_OK;
+        }
+        return ESP_ERR_NVS_NOT_FOUND;
+    }
+    if (handle == 2 || handle == 4) {
         if (!strcmp(key, "pending_bundle")) {
             bundle_present = false;
         } else if (!strcmp(key, "pending_copy")) {
@@ -382,7 +466,7 @@ esp_err_t nvs_erase_key(nvs_handle_t handle, const char *key)
         } else if (!strcmp(key, "clear")) {
             monitor_clearing = false;
         } else {
-            monitor_present[monitor_index(key)] = false;
+            monitor_present[handle == 4][monitor_index(key)] = false;
         }
         return ESP_OK;
     }
@@ -448,7 +532,7 @@ esp_err_t nvs_erase_key(nvs_handle_t handle, const char *key)
 
 esp_err_t nvs_commit(nvs_handle_t handle)
 {
-    assert(handle == 1 || handle == 2);
+    assert(handle >= 1 && handle <= 4);
     return handle == 1 && fail_commit_after_marker && marker_erased ? ESP_FAIL : ESP_OK;
 }
 
@@ -470,6 +554,16 @@ static esp_err_t iterate_from(unsigned first, int type, nvs_iterator_t *iterator
 
 esp_err_t nvs_entry_find_in_handle(nvs_handle_t handle, int type, nvs_iterator_t *iterator)
 {
+    if (handle == 2 && type == NVS_TYPE_ANY) {
+        for (unsigned i = 0; i < MONITOR_BLOCK_COUNT; ++i) {
+            if (monitor_present[0][i]) {
+                *iterator = &iterator_storage;
+                return ESP_OK;
+            }
+        }
+        *iterator = NULL;
+        return ESP_ERR_NVS_NOT_FOUND;
+    }
     assert(handle == 1);
     return iterate_from(0, type, iterator);
 }
@@ -760,6 +854,8 @@ static void reset_journals(void)
     memset(td_bpm, 0, sizeof(td_bpm));
     memset(td_flags, 0, sizeof(td_flags));
     td_stage = 0;
+    td_namespace_phase = yd_monitor_preference = 0;
+    td_partition_present = td_import_pending = false;
     assert(!copy_present && !bundle_present && !monitor_migrating && !monitor_clearing && !td_snapshot_key);
 }
 
@@ -919,10 +1015,103 @@ static void test_td_staging_blocks_writes(void)
     flash_records[0] = (UINT64_C(1) << 32) | 36;
     td_bpm[0] = 154;
     td_partition_present = td_import_pending = true;
+    td_import = (movement_td_import_t){0};
     assert(reboot() == ESP_ERR_INVALID_STATE);
     assert(flash_records[0] == ((UINT64_C(1) << 32) | 36));
     assert(td_bpm[0] == 154 && td_stage == 0);
     td_partition_present = td_import_pending = false;
+}
+
+static void test_recovers_td_partition_imports(void)
+{
+    reset_journals();
+    td_partition_present = true;
+    td_namespace_phase = 2;
+    assert(reboot_both() == ESP_OK);
+    movement_record_t heart = movement_record_with_heart(40, (movement_heart_record_t){.automatic_bpm = 154});
+    assert(movement_monitor_store_append(&monitor, heart) == ESP_OK);
+    heart.stamp = 41;
+    assert(movement_monitor_store_append(&monitor, heart) == ESP_OK);
+    flash_records[0] = (UINT64_C(1) << 32) | 12;
+    flash_records[1] = (UINT64_C(2) << 32) | 13;
+    td_import_pending = true;
+    td_import = (movement_td_import_t){MOVEMENT_TD_IMPORT_PREPARED, 1, 2, 1, 2};
+    fail_monitor_block = true;
+    assert(reboot_both() == ESP_FAIL && td_import_pending && log.count == 1);
+    fail_monitor_block = false;
+    assert(reboot_both() == ESP_OK && !td_import_pending);
+    assert(log.count == 1 && monitor.count == 1 && movement_log_record(&monitor, 0).stamp == 40);
+
+    flash_records[1] = (UINT64_C(2) << 32) | 14;
+    assert(movement_monitor_store_append(&monitor, heart) == ESP_OK);
+    td_import_pending = true;
+    td_import = (movement_td_import_t){MOVEMENT_TD_IMPORT_COMMITTED, 1, 1, 1, 1};
+    assert(reboot_both() == ESP_OK && !td_import_pending && log.count == 2 && monitor.count == 2);
+}
+
+static void test_td_clear_replays_and_legacy_monitor_stays_selected(void)
+{
+    reset_journals();
+    assert(reboot_both() == ESP_OK);
+    movement_record_t heart = movement_record_with_heart(40, (movement_heart_record_t){.automatic_bpm = 154});
+    assert(movement_monitor_store_append(&monitor, heart) == ESP_OK);
+    td_partition_present = true;
+    flash_records[0] = (UINT64_C(1) << 32) | 12;
+    flash_records[1] = (UINT64_C(2) << 32) | 13;
+    const uint32_t snapshot[] = {1, 2, 12};
+    memcpy(td_snapshot, snapshot, sizeof(snapshot));
+    td_snapshot[sizeof(snapshot)] = 0;
+    td_snapshot_size = sizeof(snapshot) + 1;
+    td_snapshot_key = "td_clear_heart";
+    assert(reboot_both() == ESP_OK && !td_snapshot_key && yd_monitor_preference == 1);
+    assert(log.count == 1 && monitor.count == 1);
+    assert(movement_monitor_store_clear(&monitor) == ESP_OK);
+    assert(reboot_both() == ESP_OK && !monitor.count && yd_monitor_preference == 1);
+}
+
+static bool upload_chunk(void *context, const uint8_t *data, size_t size)
+{
+    size_t *offset = context;
+    assert(movement_backup_stage_write(*offset, data, size) == ESP_OK);
+    *offset += size;
+    return true;
+}
+
+static void test_flash_stage_import(void)
+{
+    reset_journals();
+    assert(reboot_both() == ESP_OK);
+    movement_record_t pending = movement_record_with_heart(50, (movement_heart_record_t){
+        .automatic_bpm = 154, .suspected_movement = true,
+    });
+    assert(movement_monitor_store_append(&monitor, pending) == ESP_OK);
+    static movement_log_t source, source_monitor;
+    movement_heart_record_t reviewed = movement_record_heart(pending);
+    reviewed.movement_saved = true;
+    movement_record_t confirmed = movement_record_with_heart(pending.stamp, reviewed);
+    assert(movement_log_append(&source, (movement_record_t){20, MOVEMENT_CONTRACTION | MOVEMENT_RECORD_STRONG}));
+    assert(movement_log_append(&source, movement_record_as_detail(confirmed)));
+    assert(movement_log_append(&source_monitor, confirmed));
+    assert(movement_log_append(&source_monitor, pending));
+
+    size_t size = MOVEMENT_BACKUP_HEADER_SIZE + (source.count + source_monitor.count) * sizeof(movement_record_t);
+    size_t sent = 0;
+    assert(movement_backup_stage_begin(size) == ESP_OK);
+    assert(movement_backup_stream(&source, &source_monitor, MOVEMENT_BACKUP_YUNJI, upload_chunk, &sent) && sent == size);
+    movement_backup_plan_t plan;
+    assert(movement_backup_stage_prepare(size, &log, &monitor, &plan) == ESP_OK);
+    assert(plan.details == 2 && plan.monitor == 1 && plan.reviews.count == 1);
+    assert(!log.count && monitor.count == 1);
+    fail_monitor_block = true;
+    assert(movement_backup_stage_apply(&log, &monitor, &plan) == ESP_FAIL && bundle_present && !log.count);
+    fail_monitor_block = false;
+    assert(reboot_both() == ESP_OK && !bundle_present && !log.count && monitor.count == 1);
+    assert(movement_backup_stage_apply(&log, &monitor, &plan) == ESP_OK);
+    assert(reboot_both() == ESP_OK && log.count == 2 && monitor.count == 2);
+    assert(movement_record_heart(movement_log_record(&monitor, 1)).movement_saved);
+    assert(!movement_record_heart(movement_log_record(&monitor, 0)).movement_saved);
+    assert(movement_backup_stage_prepare(size, &log, &monitor, &plan) == ESP_OK);
+    assert(!plan.details && !plan.monitor && !plan.reviews.count);
 }
 
 static void test_bundle_rolls_back_both_journals(void)
@@ -992,6 +1181,9 @@ int main(void)
     test_monitor_ring_does_not_replace_details();
     test_td_replays_interrupted_delete_and_clear();
     test_td_staging_blocks_writes();
+    test_recovers_td_partition_imports();
+    test_td_clear_replays_and_legacy_monitor_stays_selected();
+    test_flash_stage_import();
     test_bundle_rolls_back_both_journals();
     test_bundle_replays_review_without_copying_twice();
     puts("Movement storage settings, import, clear, interruption recovery and wraparound: PASS");

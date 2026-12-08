@@ -349,28 +349,24 @@ static esp_err_t recover_bundle(movement_log_t *monitor, movement_log_t *details
     return finish_bundle(monitor, details, &pending);
 }
 
-esp_err_t movement_monitor_store_import_bundle(movement_log_t *monitor, movement_log_t *details,
-                                              const movement_backup_bundle_t *bundle,
-                                              const movement_backup_reviews_t *reviews)
+esp_err_t movement_monitor_store_import_transaction(movement_log_t *monitor, movement_log_t *details,
+                                                   unsigned detail_count, unsigned monitor_count,
+                                                   const movement_backup_reviews_t *reviews,
+                                                   movement_backup_append_t append, void *context)
 {
-    if (bundle->detail_count > MOVEMENT_CAPACITY - details->count ||
-        bundle->detail_count > UINT32_MAX - details->last_sequence ||
-        bundle->monitor_count > MOVEMENT_CAPACITY - monitor->count ||
-        bundle->monitor_count > UINT32_MAX - monitor->last_sequence) {
+    if (detail_count > MOVEMENT_CAPACITY - details->count || detail_count > UINT32_MAX - details->last_sequence ||
+        monitor_count > MOVEMENT_CAPACITY - monitor->count || monitor_count > UINT32_MAX - monitor->last_sequence) {
         return ESP_ERR_INVALID_SIZE;
     }
     pending_bundle_t pending = {
         .phase = BUNDLE_PREPARED,
-        .details_before = details->last_sequence, .details_count = bundle->detail_count,
-        .monitor_before = monitor->last_sequence, .monitor_count = bundle->monitor_count,
+        .details_before = details->last_sequence, .details_count = detail_count,
+        .monitor_before = monitor->last_sequence, .monitor_count = monitor_count,
     };
     memcpy(pending.review_slots, reviews->slots, sizeof(pending.review_slots));
     esp_err_t error = commit(nvs_set_blob(s_monitor_store, BUNDLE_KEY, &pending, sizeof(pending)));
     if (error == ESP_OK) {
-        error = movement_store_import(details, bundle->details, bundle->detail_count);
-    }
-    if (error == ESP_OK) {
-        error = movement_monitor_store_import(monitor, bundle->monitor, bundle->monitor_count);
+        error = append(monitor, details, context);
     }
     if (error == ESP_OK) {
         pending.phase = BUNDLE_COMMITTED;
@@ -389,6 +385,21 @@ esp_err_t movement_monitor_store_import_bundle(movement_log_t *monitor, movement
         movement_log_undo(monitor);
     }
     return error;
+}
+
+static esp_err_t append_bundle(movement_log_t *monitor, movement_log_t *details, void *context)
+{
+    const movement_backup_bundle_t *bundle = context;
+    esp_err_t error = movement_store_import(details, bundle->details, bundle->detail_count);
+    return error == ESP_OK ? movement_monitor_store_import(monitor, bundle->monitor, bundle->monitor_count) : error;
+}
+
+esp_err_t movement_monitor_store_import_bundle(movement_log_t *monitor, movement_log_t *details,
+                                              const movement_backup_bundle_t *bundle,
+                                              const movement_backup_reviews_t *reviews)
+{
+    return movement_monitor_store_import_transaction(monitor, details, bundle->detail_count, bundle->monitor_count,
+                                                     reviews, append_bundle, (void *)bundle);
 }
 
 esp_err_t movement_monitor_store_save_movements(movement_log_t *monitor, movement_log_t *details,
@@ -492,22 +503,103 @@ static esp_err_t migrate_experimental_journal(movement_log_t *monitor)
     return error == ESP_OK ? movement_store_remove_early_monitor() : error;
 }
 
-esp_err_t movement_monitor_store_open(movement_log_t *monitor, movement_log_t *details)
+static esp_err_t existing_movement_monitor(bool *present)
 {
-    // Recent TD installations can already have a dedicated monitoring partition.
-    const char *partition = "heart_data";
-    esp_err_t error = nvs_flash_init_partition(partition);
+    nvs_handle_t old;
+    esp_err_t error = nvs_open_from_partition("movement", MONITOR_NAMESPACE, NVS_READONLY, &old);
+    if (error == ESP_OK) {
+        nvs_iterator_t iterator = NULL;
+        error = nvs_entry_find_in_handle(old, NVS_TYPE_ANY, &iterator);
+        nvs_release_iterator(iterator);
+        nvs_close(old);
+    }
+    *present = error == ESP_OK;
+    return error == ESP_ERR_NVS_NOT_FOUND ? ESP_OK : error;
+}
+
+static esp_err_t open_monitor_namespace(bool td_import_pending)
+{
+    esp_err_t error = nvs_flash_init_partition("heart_data");
     if (error == ESP_ERR_NOT_FOUND) {
-        partition = "movement";
-    } else if (error != ESP_OK) {
+        return nvs_open_from_partition("movement", MONITOR_NAMESPACE, NVS_READWRITE, &s_monitor_store);
+    }
+    if (error != ESP_OK) {
         return error;
     }
-    error = nvs_open_from_partition(partition, MONITOR_NAMESPACE, NVS_READWRITE, &s_monitor_store);
+    error = nvs_open_from_partition("heart_data", MONITOR_NAMESPACE, NVS_READWRITE, &s_monitor_store);
+    if (error != ESP_OK || td_import_pending) {
+        return error;
+    }
+
+    // TD publishes this marker only after copying every monitoring block.
+    uint32_t phase;
+    error = nvs_get_u32(s_monitor_store, "old_namespace", &phase);
+    if (error == ESP_OK) {
+        if (phase == 1 || phase == 2) {
+            return ESP_OK;
+        }
+        error = ESP_ERR_INVALID_STATE;
+    }
+    bool use_movement = false;
+    if (error == ESP_ERR_NVS_NOT_FOUND) {
+        uint32_t preferred;
+        error = nvs_get_u32(s_monitor_store, "yd_movement", &preferred);
+        if (error == ESP_OK) {
+            use_movement = preferred == 1;
+            if (!use_movement) {
+                error = ESP_ERR_INVALID_STATE;
+            }
+        } else if (error == ESP_ERR_NVS_NOT_FOUND) {
+            error = existing_movement_monitor(&use_movement);
+            if (error == ESP_OK && use_movement) {
+                // Keep older Yunji journals and incomplete TD copies on the
+                // original partition, even if that journal is later cleared.
+                error = commit(nvs_set_u32(s_monitor_store, "yd_movement", 1));
+            }
+        }
+    }
+    if (error != ESP_OK || use_movement) {
+        nvs_close(s_monitor_store);
+    }
+    return error == ESP_OK && use_movement ?
+           nvs_open_from_partition("movement", MONITOR_NAMESPACE, NVS_READWRITE, &s_monitor_store) : error;
+}
+
+static esp_err_t recover_td_backup(movement_log_t *monitor, const movement_log_t *details,
+                                   const movement_td_import_t *pending)
+{
+    if (!pending->phase) {
+        return ESP_OK;
+    }
+    bool committed = pending->phase == MOVEMENT_TD_IMPORT_COMMITTED;
+    if (details->last_sequence != pending->details_before + (committed ? pending->details_count : 0)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    esp_err_t error;
+    if (committed) {
+        error = monitor->last_sequence == pending->monitor_before + pending->monitor_count ?
+                ESP_OK : ESP_ERR_INVALID_STATE;
+    } else {
+        error = rollback_monitor(monitor, pending->monitor_before, pending->monitor_count);
+    }
+    return error == ESP_OK ? movement_store_finish_td_import() : error;
+}
+
+esp_err_t movement_monitor_store_open(movement_log_t *monitor, movement_log_t *details)
+{
+    movement_td_import_t td;
+    esp_err_t error = movement_store_read_td_import(&td);
+    if (error == ESP_OK) {
+        error = open_monitor_namespace(td.phase != 0);
+    }
     if (error != ESP_OK) {
         return error;
     }
     memset(monitor, 0, sizeof(*monitor));
     error = restore_monitor(monitor);
+    if (error == ESP_OK) {
+        error = recover_td_backup(monitor, details, &td);
+    }
     if (error == ESP_OK) {
         error = recover_bundle(monitor, details);
     }

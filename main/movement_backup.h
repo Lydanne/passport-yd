@@ -26,9 +26,29 @@ size_t movement_backup_buffer_size(const uint8_t header[MOVEMENT_BACKUP_HEADER_S
 bool movement_backup_read_bundle(uint8_t *data, size_t size, movement_backup_bundle_t *bundle);
 void movement_backup_free_bundle(movement_backup_bundle_t *bundle);
 
+typedef bool (*movement_backup_receive_t)(void *context, uint8_t *data, size_t size);
+typedef enum {
+    MOVEMENT_BACKUP_LOAD_OK, MOVEMENT_BACKUP_LOAD_INVALID,
+    MOVEMENT_BACKUP_LOAD_INCOMPLETE, MOVEMENT_BACKUP_LOAD_NO_MEMORY,
+} movement_backup_load_t;
+
+// Receive exactly the requested bytes each time. Only a valid file yields an owned bundle.
+movement_backup_load_t movement_backup_load(size_t size, movement_backup_receive_t receive, void *context,
+                                            movement_backup_bundle_t *bundle);
+
+// Read a validated backup in entry order without allocating a decoded journal.
+typedef bool (*movement_backup_visit_t)(void *context, movement_record_t record, bool monitor, unsigned index);
+bool movement_backup_scan(const uint8_t *data, size_t size, movement_backup_visit_t visit, void *context);
+movement_record_t movement_backup_match_key(movement_record_t record);
+
 typedef bool (*movement_backup_send_t)(void *context, const uint8_t *data, size_t size);
-// Export both Yunji journals, or just monitoring in TD v0.8's format.
-bool movement_backup_stream(const movement_log_t *details, const movement_log_t *monitor, bool td,
+typedef enum {
+    MOVEMENT_BACKUP_YUNJI, MOVEMENT_BACKUP_TD_HEART, MOVEMENT_BACKUP_TD,
+} movement_backup_format_t;
+
+// TD exports project fetal movements into the destination's single record type.
+bool movement_backup_stream(const movement_log_t *details, const movement_log_t *monitor,
+                            movement_backup_format_t format,
                             movement_backup_send_t send, void *context);
 
 typedef enum {

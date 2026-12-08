@@ -18,6 +18,8 @@
 #define REWRITE_KEY "pending_rewrite"
 #define SAVE_MOVEMENT_KEY "save_movement"
 #define TD_PACK_KEY "td_packed"
+#define TD_RECOVERY_NAMESPACE "td_recovery"
+#define TD_IMPORT_KEY "backup_import"
 #define EARLY_MONITOR_KEY "heart_v1"
 #define LEGACY_SETTINGS_KEY "settings"
 #define SETTINGS_V3_KEY "settings_v3"
@@ -141,13 +143,18 @@ static esp_err_t read_pending_import(pending_import_t *pending)
            pending->count <= UINT32_MAX - pending->before ? ESP_OK : ESP_ERR_INVALID_STATE;
 }
 
-static esp_err_t erase_marker(const char *key)
+static esp_err_t erase_marker_from(nvs_handle_t store, const char *key)
 {
-    esp_err_t error = nvs_erase_key(s_store, key);
-    return error == ESP_OK ? nvs_commit(s_store) : error;
+    esp_err_t error = nvs_erase_key(store, key);
+    return error == ESP_OK ? nvs_commit(store) : error;
 }
 
-static esp_err_t rollback_import(const pending_import_t *pending)
+static esp_err_t erase_marker(const char *key)
+{
+    return erase_marker_from(s_store, key);
+}
+
+static esp_err_t discard_import_slots(const pending_import_t *pending, bool td)
 {
     for (uint32_t i = 0; i < pending->count; ++i) {
         uint32_t sequence = pending->before + 1 + i;
@@ -166,11 +173,24 @@ static esp_err_t rollback_import(const pending_import_t *pending)
         if (error != ESP_OK && error != ESP_ERR_NVS_NOT_FOUND) {
             return error;
         }
+        if (td) {
+            char automatic[10];
+            snprintf(automatic, sizeof(automatic), "a%08" PRIx32, sequence);
+            error = nvs_erase_key(s_store, automatic);
+            if (error != ESP_OK && error != ESP_ERR_NVS_NOT_FOUND) {
+                return error;
+            }
+        }
         if ((i + 1) % 32 == 0) {
             vTaskDelay(1);
         }
     }
-    esp_err_t error = nvs_commit(s_store);
+    return nvs_commit(s_store);
+}
+
+static esp_err_t rollback_import(const pending_import_t *pending)
+{
+    esp_err_t error = discard_import_slots(pending, false);
     return error == ESP_OK ? erase_marker(IMPORT_KEY) : error;
 }
 
@@ -400,10 +420,10 @@ static bool td_snapshot_range(const td_snapshot_t *snapshot, unsigned kept, td_o
     return true;
 }
 
-static esp_err_t recover_td_snapshot(const char *key, td_operation_t operation)
+static esp_err_t recover_td_snapshot(nvs_handle_t source, const char *key, td_operation_t operation)
 {
     size_t size = 0;
-    esp_err_t error = nvs_get_blob(s_store, key, NULL, &size);
+    esp_err_t error = nvs_get_blob(source, key, NULL, &size);
     if (error != ESP_OK) {
         return error;
     }
@@ -425,7 +445,7 @@ static esp_err_t recover_td_snapshot(const char *key, td_operation_t operation)
     size_t read_size = size;
     uint32_t erase_first;
     unsigned erase_count;
-    error = nvs_get_blob(s_store, key, snapshot, &read_size);
+    error = nvs_get_blob(source, key, snapshot, &read_size);
     if (error == ESP_OK && (read_size != size ||
         !td_snapshot_range(snapshot, kept, operation, &erase_first, &erase_count))) {
         error = ESP_ERR_INVALID_STATE;
@@ -467,7 +487,7 @@ static esp_err_t recover_td_snapshot(const char *key, td_operation_t operation)
         error = nvs_commit(s_store);
     }
     free(snapshot);
-    return error == ESP_OK ? erase_marker(key) : error;
+    return error == ESP_OK ? erase_marker_from(source, key) : error;
 }
 
 static esp_err_t recover_td_journal(void)
@@ -478,63 +498,76 @@ static esp_err_t recover_td_journal(void)
         {"clear_heart", TD_CLEAR_HEART},
     };
     for (unsigned i = 0; i < sizeof(markers) / sizeof(*markers); ++i) {
-        esp_err_t error = recover_td_snapshot(markers[i].key, markers[i].operation);
+        esp_err_t error = recover_td_snapshot(s_store, markers[i].key, markers[i].operation);
         if (error != ESP_OK && error != ESP_ERR_NVS_NOT_FOUND) {
             return error;
         }
     }
-    esp_err_t error = recover_td_snapshot("pending_delone2", TD_DELETE_RECORD);
+    esp_err_t error = recover_td_snapshot(s_store, "pending_delone2", TD_DELETE_RECORD);
     if (error == ESP_ERR_NVS_NOT_FOUND) {
-        error = recover_td_snapshot("pending_delone", TD_DELETE_RECORD_V1);
+        error = recover_td_snapshot(s_store, "pending_delone", TD_DELETE_RECORD_V1);
     }
     return error == ESP_ERR_NVS_NOT_FOUND ? ESP_OK : error;
 }
 
-// The separate TD staging partition uses a different two-log protocol. Check
-// its markers before Yunji changes the shared movement namespace.
-static esp_err_t check_td_partition(void)
+static esp_err_t open_td_recovery(nvs_open_mode_t mode, nvs_handle_t *source)
 {
     esp_err_t error = nvs_flash_init_partition("heart_data");
-    if (error != ESP_OK) {
-        return error == ESP_ERR_NOT_FOUND ? ESP_OK : error;
+    if (error == ESP_ERR_NOT_FOUND) {
+        return ESP_ERR_NVS_NOT_FOUND;
     }
+    return error == ESP_OK ? nvs_open_from_partition("heart_data", TD_RECOVERY_NAMESPACE, mode, source) : error;
+}
+
+esp_err_t movement_store_read_td_import(movement_td_import_t *pending)
+{
+    *pending = (movement_td_import_t){0};
     nvs_handle_t source;
-    error = nvs_open_from_partition("heart_data", "td_recovery", NVS_READONLY, &source);
+    esp_err_t error = open_td_recovery(NVS_READONLY, &source);
     if (error == ESP_OK) {
-        size_t size = 0;
-        error = nvs_get_blob(source, "backup_import", NULL, &size);
-        if (error == ESP_ERR_NVS_NOT_FOUND) {
-            error = nvs_get_blob(source, "clear_heart", NULL, &size);
-        }
+        size_t size = sizeof(*pending);
+        error = nvs_get_blob(source, TD_IMPORT_KEY, pending, &size);
         nvs_close(source);
-        if (error != ESP_ERR_NVS_NOT_FOUND) {
-            return error == ESP_OK ? ESP_ERR_INVALID_STATE : error;
-        }
-    } else if (error != ESP_ERR_NVS_NOT_FOUND) {
-        return error;
-    }
-    error = nvs_open_from_partition("heart_data", "heart_monitor", NVS_READONLY, &source);
-    if (error == ESP_OK) {
-        uint32_t phase;
-        error = nvs_get_u32(source, "old_namespace", &phase);
-        nvs_close(source);
-        if (error != ESP_ERR_NVS_NOT_FOUND) {
-            return error == ESP_OK && (phase != 1 && phase != 2) ? ESP_ERR_INVALID_STATE : error;
-        }
-    } else if (error != ESP_ERR_NVS_NOT_FOUND) {
-        return error;
-    }
-    error = nvs_open_from_partition(STORE_PARTITION, "heart_monitor", NVS_READONLY, &source);
-    if (error == ESP_OK) {
-        nvs_iterator_t iterator = NULL;
-        error = nvs_entry_find_in_handle(source, NVS_TYPE_ANY, &iterator);
-        nvs_release_iterator(iterator);
-        nvs_close(source);
-        if (error == ESP_OK) {
+        if (error == ESP_OK && (size != sizeof(*pending) ||
+            (pending->phase != MOVEMENT_TD_IMPORT_PREPARED && pending->phase != MOVEMENT_TD_IMPORT_COMMITTED) ||
+            !(pending->details_count || pending->monitor_count) || pending->details_count > MOVEMENT_CAPACITY ||
+            pending->monitor_count > MOVEMENT_CAPACITY || pending->details_count > UINT32_MAX - pending->details_before ||
+            pending->monitor_count > UINT32_MAX - pending->monitor_before)) {
             return ESP_ERR_INVALID_STATE;
         }
     }
     return error == ESP_ERR_NVS_NOT_FOUND ? ESP_OK : error;
+}
+
+esp_err_t movement_store_finish_td_import(void)
+{
+    nvs_handle_t source;
+    esp_err_t error = open_td_recovery(NVS_READWRITE, &source);
+    if (error == ESP_OK) {
+        error = erase_marker_from(source, TD_IMPORT_KEY);
+        nvs_close(source);
+    }
+    return error;
+}
+
+static esp_err_t recover_external_td_clear(void)
+{
+    nvs_handle_t source;
+    esp_err_t error = open_td_recovery(NVS_READONLY, &source);
+    if (error == ESP_OK) {
+        size_t size = 0;
+        error = nvs_get_blob(source, "clear_heart", NULL, &size);
+        nvs_close(source);
+    }
+    if (error != ESP_OK) {
+        return error == ESP_ERR_NVS_NOT_FOUND ? ESP_OK : error;
+    }
+    error = open_td_recovery(NVS_READWRITE, &source);
+    if (error == ESP_OK) {
+        error = recover_td_snapshot(source, "clear_heart", TD_CLEAR_HEART);
+        nvs_close(source);
+    }
+    return error;
 }
 
 static esp_err_t read_td_heart(uint32_t sequence, movement_heart_record_t *heart)
@@ -710,7 +743,8 @@ esp_err_t movement_store_open(movement_log_t *log)
     if (error != ESP_OK) {
         return error;
     }
-    error = check_td_partition();
+    movement_td_import_t td;
+    error = movement_store_read_td_import(&td);
     if (error != ESP_OK) {
         return error;
     }
@@ -722,6 +756,9 @@ esp_err_t movement_store_open(movement_log_t *log)
     pending_import_t pending = {0};
     error = recover_td_journal();
     if (error == ESP_OK) {
+        error = recover_external_td_clear();
+    }
+    if (error == ESP_OK) {
         error = recover_clear(log);
     }
     if (error == ESP_OK) {
@@ -729,6 +766,13 @@ esp_err_t movement_store_open(movement_log_t *log)
     }
     if (error == ESP_OK) {
         error = read_pending_import(&pending);
+    }
+    if (error == ESP_OK && td.phase) {
+        if (pending.count) {
+            error = ESP_ERR_INVALID_STATE;
+        } else if (td.phase == MOVEMENT_TD_IMPORT_PREPARED) {
+            pending = (pending_import_t){.before = td.details_before, .count = td.details_count};
+        }
     }
     if (error != ESP_OK) {
         nvs_close(s_store);
@@ -755,9 +799,14 @@ esp_err_t movement_store_open(movement_log_t *log)
     }
     nvs_release_iterator(iterator);
     if (error == ESP_ERR_NVS_NOT_FOUND && movement_restore_finish(log, &restore)) {
+        if (td.phase && log->last_sequence != td.details_before +
+            (td.phase == MOVEMENT_TD_IMPORT_COMMITTED ? td.details_count : 0)) {
+            nvs_close(s_store);
+            return ESP_ERR_INVALID_STATE;
+        }
         if (!pending.count ||
             (log->last_sequence == pending.before && pending.count <= MOVEMENT_CAPACITY - log->count)) {
-            error = pending.count ? rollback_import(&pending) : ESP_OK;
+            error = !pending.count ? ESP_OK : td.phase ? discard_import_slots(&pending, true) : rollback_import(&pending);
             if (error == ESP_OK) {
                 error = pack_td_records(log);
             }

@@ -201,14 +201,31 @@ static bool receive_stream(void *context, const uint8_t *chunk, size_t size)
     return true;
 }
 
+typedef struct {
+    const uint8_t *bytes;
+    size_t size, offset, largest_read;
+} backup_input_t;
+
+static bool receive_bytes(void *context, uint8_t *bytes, size_t size)
+{
+    backup_input_t *input = context;
+    if (size > input->size - input->offset) {
+        return false;
+    }
+    memcpy(bytes, input->bytes + input->offset, size);
+    input->offset += size;
+    if (size > input->largest_read) {
+        input->largest_read = size;
+    }
+    return true;
+}
+
 static movement_backup_bundle_t decode_bundle(const uint8_t *bytes, size_t size)
 {
-    size_t capacity = movement_backup_buffer_size(bytes, size);
-    void *upload = malloc(capacity);
+    backup_input_t input = {.bytes = bytes, .size = size};
     movement_backup_bundle_t bundle;
-    assert(upload);
-    memcpy(upload, bytes, size);
-    assert(movement_backup_read_bundle(upload, size, &bundle));
+    assert(movement_backup_load(size, receive_bytes, &input, &bundle) == MOVEMENT_BACKUP_LOAD_OK);
+    assert(input.offset == size);
     return bundle;
 }
 
@@ -278,6 +295,113 @@ static void distinguishes_the_two_version_eight_formats(void)
     movement_backup_free_bundle(&bundle);
 }
 
+typedef struct {
+    const movement_backup_bundle_t *bundle;
+    unsigned details, monitor;
+} scan_check_t;
+
+static bool matches_decoded_record(void *context, movement_record_t record, bool monitor, unsigned index)
+{
+    scan_check_t *check = context;
+    const movement_backup_bundle_t *bundle = check->bundle;
+    unsigned *seen = monitor ? &check->monitor : &check->details;
+    assert(index == (*seen)++);
+    assert(index < (monitor ? bundle->monitor_count : bundle->detail_count));
+    movement_record_t expected = monitor ? bundle->monitor[index] : bundle->details[index];
+    assert(record.stamp == expected.stamp && record.flags == expected.flags);
+    return true;
+}
+
+static void verify_scan_matches_bundle(const uint8_t *bytes, size_t size, const movement_backup_bundle_t *bundle)
+{
+    scan_check_t check = {.bundle = bundle};
+    assert(movement_backup_scan(bytes, size, matches_decoded_record, &check));
+    assert(check.details == bundle->detail_count && check.monitor == bundle->monitor_count);
+}
+
+static void writes_td_compatible_details_and_monitor(void)
+{
+    static movement_log_t monitor;
+    log = (movement_log_t){0};
+    movement_record_t original = movement_record_with_heart(60, (movement_heart_record_t){
+        .automatic_bpm = 154, .suspected_movement = true, .movement_saved = true,
+    });
+    movement_record_t copy = movement_record_as_detail(original);
+    copy.stamp = 82;
+    assert(movement_log_append(&monitor, original));
+    assert(movement_log_append(&log, (movement_record_t){23, MOVEMENT_RECORD_STRONG}));
+    assert(movement_log_append(&log, (movement_record_t){23, MOVEMENT_CONTRACTION}));
+    assert(movement_log_append(&log, copy));
+
+    stream_length = 0;
+    assert(movement_backup_stream(&log, &monitor, MOVEMENT_BACKUP_TD, receive_stream, NULL) && data[6] == 8);
+    movement_backup_bundle_t bundle = decode_bundle(data, stream_length);
+    assert(bundle.detail_count == 2 && bundle.monitor_count == 1);
+    assert(bundle.details[0].stamp == 23 && bundle.details[0].flags == MOVEMENT_FETAL);
+    assert(bundle.details[1].stamp == copy.stamp && bundle.details[1].flags == copy.flags);
+    assert(bundle.monitor[0].stamp == original.stamp && bundle.monitor[0].flags == original.flags);
+    verify_scan_matches_bundle(data, stream_length, &bundle);
+    movement_backup_free_bundle(&bundle);
+
+    assert(movement_log_undo(&log));
+    stream_length = 0;
+    assert(movement_backup_stream(&log, &monitor, MOVEMENT_BACKUP_TD, receive_stream, NULL) && data[6] == 8);
+    bundle = decode_bundle(data, stream_length);
+    assert(bundle.detail_count == 1 && bundle.monitor_count == 1);
+    verify_scan_matches_bundle(data, stream_length, &bundle);
+    movement_backup_free_bundle(&bundle);
+}
+
+static void write_fixture_word(uint8_t *bytes, uint32_t word)
+{
+    for (unsigned i = 0; i < 4; ++i) {
+        bytes[i] = (uint8_t)(word >> (8 * i));
+    }
+}
+
+static void receives_full_td_export_in_chunks(void)
+{
+    // A TD v8 export with 4,096 records per journal. The first manual
+    // entry makes one heart tag and its timestamp span two reads.
+    static const uint8_t header[] = {
+        0x50, 0x41, 0x53, 0x53, 0x54, 0x44, 0x08, 0x00, 0x00, 0x20, 0x00, 0x00, 0x3e, 0xab, 0x7d, 0xef,
+    };
+    memcpy(data, header, sizeof(header));
+    write_fixture_word(data + sizeof(header), 10000);
+    size_t length = sizeof(header) + 4;
+    for (unsigned i = 1; i < MOVEMENT_CAPACITY; ++i) {
+        write_fixture_word(data + length, UINT32_C(0xfffffec0));
+        write_fixture_word(data + length + 4, 10000 + i);
+        length += 8;
+    }
+    for (unsigned i = 0; i < MOVEMENT_CAPACITY; ++i) {
+        write_fixture_word(data + length, UINT32_C(0xfffff6c0));
+        write_fixture_word(data + length + 4, 20000 + i);
+        length += 8;
+    }
+
+    backup_input_t input = {.bytes = data, .size = length};
+    movement_backup_bundle_t bundle;
+    assert(movement_backup_load(length, receive_bytes, &input, &bundle) == MOVEMENT_BACKUP_LOAD_OK);
+    assert(input.offset == length && input.largest_read <= 1024);
+    assert(bundle.detail_count == MOVEMENT_CAPACITY && bundle.monitor_count == MOVEMENT_CAPACITY);
+    assert(bundle.details[0].stamp == 10000 && bundle.details[0].flags == MOVEMENT_FETAL);
+    assert(bundle.details[MOVEMENT_CAPACITY - 1].stamp == 10000 + MOVEMENT_CAPACITY - 1);
+    assert(movement_record_heart(bundle.details[64]).detail_only && bundle.details[64].stamp == 10064);
+    assert(bundle.monitor[0].stamp == 20000 && bundle.monitor[MOVEMENT_CAPACITY - 1].stamp == 20000 + MOVEMENT_CAPACITY - 1);
+    assert(movement_record_heart(bundle.monitor[0]).movement_saved);
+    assert(movement_record_heart(bundle.monitor[0]).automatic_bpm == 154);
+    verify_scan_matches_bundle(data, length, &bundle);
+    movement_backup_free_bundle(&bundle);
+
+    input = (backup_input_t){.bytes = data, .size = length - 1};
+    assert(movement_backup_load(length, receive_bytes, &input, &bundle) == MOVEMENT_BACKUP_LOAD_INCOMPLETE);
+    data[12] ^= 1;
+    input = (backup_input_t){.bytes = data, .size = length};
+    assert(movement_backup_load(length, receive_bytes, &input, &bundle) == MOVEMENT_BACKUP_LOAD_INVALID);
+    assert(!bundle.details && !bundle.monitor);
+}
+
 int main(void)
 {
     preserves_timestamps_and_entry_order();
@@ -289,5 +413,7 @@ int main(void)
     preserves_review_on_mixed_backup_import();
     restores_journals_independently();
     distinguishes_the_two_version_eight_formats();
+    writes_td_compatible_details_and_monitor();
+    receives_full_td_export_in_chunks();
     puts("Movement backup format and idempotent merge: PASS");
 }

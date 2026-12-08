@@ -15,3 +15,8 @@ esp_err_t movement_monitor_store_save_movements(movement_log_t *monitor, movemen
 esp_err_t movement_monitor_store_import_bundle(movement_log_t *monitor, movement_log_t *details,
                                               const movement_backup_bundle_t *bundle,
                                               const movement_backup_reviews_t *reviews);
+typedef esp_err_t (*movement_backup_append_t)(movement_log_t *monitor, movement_log_t *details, void *context);
+esp_err_t movement_monitor_store_import_transaction(movement_log_t *monitor, movement_log_t *details,
+                                                   unsigned detail_count, unsigned monitor_count,
+                                                   const movement_backup_reviews_t *reviews,
+                                                   movement_backup_append_t append, void *context);

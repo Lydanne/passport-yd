@@ -7,7 +7,7 @@
 #include "movement_transfer.h"
 
 typedef enum {
-    MOVEMENT_HOME, MOVEMENT_TODAY, MOVEMENT_WEEK,
+    MOVEMENT_HOME, MOVEMENT_TODAY, MOVEMENT_WEEK, MOVEMENT_DAY_CHART,
     MOVEMENT_TIMES, MOVEMENT_MENU, MOVEMENT_SETTINGS, MOVEMENT_CLEAR_RECORDS,
     MOVEMENT_CLOCK, MOVEMENT_UNDO, MOVEMENT_BACKUP, MOVEMENT_HEART_GUIDE, MOVEMENT_HEART_CHECK,
     MOVEMENT_HEART_HISTORY, MOVEMENT_HEART_TREND, MOVEMENT_HEART_WAVEFORM, MOVEMENT_HEART_CLEAR,
@@ -95,11 +95,16 @@ typedef struct {
     movement_record_t heart_history[MOVEMENT_HEART_TREND_POINTS];
     unsigned heart_offset, heart_count, heart_total, heart_pending, heart_movement_saved;
     bool heart_capturing, heart_paused, heart_saving;
-    movement_settings_t heart_settings;
+    movement_settings_t settings_draft;
     bool phone_clock;
     char backup_ssid[MOVEMENT_TRANSFER_SSID_SIZE];
     unsigned backup_seconds, backup_count;
 } movement_view_t;
+
+static inline const movement_settings_t *movement_display_settings(const movement_view_t *view)
+{
+    return view->page == MOVEMENT_SETTINGS ? &view->settings_draft : &view->settings;
+}
 
 static inline bool movement_heart_running(const movement_view_t *view)
 {

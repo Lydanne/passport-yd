@@ -4,7 +4,6 @@
 #include <inttypes.h>
 #include <stdatomic.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -19,6 +18,7 @@
 #include "esp_wifi_default.h"
 #include "lwip/sockets.h"
 #include "movement_backup.h"
+#include "movement_backup_store.h"
 #include "movement_dns.h"
 #include "nvs_flash.h"
 
@@ -32,6 +32,7 @@ extern const char transfer_page[] __asm__("_binary_movement_transfer_html_start"
 static const char use_device_address[] = "请使用设备屏幕上的地址"; // glyph-check: ignore
 static const char closed_transfer[] = "本次传输已结束，请在设备上重新开启热点"; // glyph-check: ignore
 static const char out_of_memory[] = "设备内存不足，请稍后重试"; // glyph-check: ignore
+static const char staging_failed[] = "设备无法暂存备份，请稍后重试"; // glyph-check: ignore
 static const char use_device_page[] = "请从设备网页发起操作"; // glyph-check: ignore
 static const char invalid_size[] = "备份文件大小不正确"; // glyph-check: ignore
 static const char incomplete_file[] = "文件未收完整，请重试"; // glyph-check: ignore
@@ -50,7 +51,10 @@ static esp_netif_t *s_ap;
 static int s_dns_socket = -1;
 static uint32_t s_portal_address;
 static bool s_network_initialized, s_event_loop_ready, s_wifi_initialized, s_wifi_running;
-static atomic_bool s_accepting, s_needs_clock, s_clock_pending;
+static atomic_bool s_needs_clock, s_clock_pending;
+// Close and accept a write through one atomic state so an accepted write can drain.
+enum { TRANSFER_OPEN = 0, TRANSFER_WRITING = 1u << 0, TRANSFER_CLOSING = 1u << 1 };
+static atomic_uint s_access = TRANSFER_CLOSING;
 static atomic_bool s_storage_failed;
 static atomic_int s_event;
 static atomic_int s_import_status;
@@ -65,15 +69,26 @@ static uint32_t s_record_ticket;
 static movement_record_change_t s_record_change;
 static int64_t s_clock_deadline, s_clock_finished_at;
 // Ownership passes to the app with MOVEMENT_TRANSFER_UPLOADED.
-static movement_backup_bundle_t s_upload;
+static movement_transfer_upload_t s_upload;
 // The HTTP task publishes this once per session using s_clock_pending.
 static movement_clock_sample_t s_phone_clock;
 
 static bool accepting_requests(void)
 {
-    return atomic_load(&s_accepting) &&
+    return !(atomic_load(&s_access) & TRANSFER_CLOSING) &&
            (s_log || (atomic_load(&s_event) == MOVEMENT_TRANSFER_ACTIVE &&
                       esp_timer_get_time() < s_clock_deadline));
+}
+
+static bool accept_write(void)
+{
+    unsigned expected = TRANSFER_OPEN;
+    return atomic_compare_exchange_strong(&s_access, &expected, TRANSFER_WRITING);
+}
+
+bool movement_transfer_request_stop(void)
+{
+    return !(atomic_fetch_or(&s_access, TRANSFER_CLOSING) & TRANSFER_WRITING);
 }
 
 static esp_err_t reply_error(httpd_req_t *request, const char *status, const char *message)
@@ -202,6 +217,16 @@ static esp_err_t serve_session(httpd_req_t *request)
     return httpd_resp_sendstr(request, body);
 }
 
+static bool read_decimal(const char **input, uint32_t *value);
+
+static bool optional_number(const char *query, const char *key, uint32_t *number)
+{
+    char value[sizeof("4294967295")];
+    const char *cursor = value;
+    esp_err_t error = httpd_query_key_value(query, key, value, sizeof(value));
+    return error == ESP_ERR_NOT_FOUND || (error == ESP_OK && read_decimal(&cursor, number) && !*cursor);
+}
+
 static esp_err_t serve_records(httpd_req_t *request)
 {
     if (!check_request(request)) {
@@ -219,33 +244,32 @@ static esp_err_t serve_records(httpd_req_t *request)
     if (!check_storage(request)) {
         return ESP_FAIL;
     }
+    char query[64] = {0};
+    uint32_t page = 0, filter = MOVEMENT_FILTER_ALL, day = UINT32_MAX;
+    esp_err_t error = httpd_req_get_url_query_str(request, query, sizeof(query));
+    if ((error != ESP_OK && error != ESP_ERR_NOT_FOUND) ||
+        (error == ESP_OK && (!optional_number(query, "page", &page) || !optional_number(query, "kind", &filter) ||
+                            !optional_number(query, "day", &day))) || filter >= MOVEMENT_FILTER_COUNT ||
+        (day != UINT32_MAX && (day > UINT32_MAX / MOVEMENT_DAY || !movement_stamp_valid(day * MOVEMENT_DAY)))) {
+        return reply_error(request, "400 Bad Request", invalid_record);
+    }
+    movement_range_t range = day == UINT32_MAX ? (movement_range_t){.end = UINT32_MAX} : movement_day_range((int)day);
+    movement_history_t history = movement_web_history(s_log, range, filter, page);
     char revision[sizeof("4294967295")];
     snprintf(revision, sizeof(revision), "%u", atomic_load(&s_record_revision));
     httpd_resp_set_hdr(request, "X-Passport-Revision", revision);
     httpd_resp_set_type(request, "application/json");
-    char chunk[512] = "[";
-    size_t used = 1;
-    bool first = true;
-    for (unsigned offset = 0; offset < s_log->count; ++offset) {
-        movement_record_t record = movement_log_record(s_log, offset);
-        if (!movement_record_visible_in_details(record)) {
-            continue;
-        }
-        if (sizeof(chunk) - used < sizeof(",[4294967295,3,255,4294967295]")) {
-            esp_err_t error = httpd_resp_send_chunk(request, chunk, used);
-            if (error != ESP_OK) {
-                return error;
-            }
-            used = 0;
-        }
-        used += snprintf(chunk + used, sizeof(chunk) - used, "%s[%" PRIu32 ",%u,%u,%" PRIu32 "]",
-                         first ? "" : ",", record.stamp, (unsigned)(record.flags & MOVEMENT_RECORD_FLAGS),
-                         (unsigned)movement_record_heart(record).automatic_bpm, s_log->last_sequence - offset);
-        first = false;
+    char body[80 + MOVEMENT_WEB_HISTORY_ROWS * sizeof(",[4294967295,3,255,4294967295,4096]")];
+    size_t used = snprintf(body, sizeof(body), "{\"page\":%u,\"total\":%u,\"pageSize\":%u,\"entries\":[",
+                           history.page, history.total, (unsigned)MOVEMENT_WEB_HISTORY_ROWS);
+    for (unsigned i = 0; i < history.count; ++i) {
+        movement_record_t record = history.records[i];
+        used += snprintf(body + used, sizeof(body) - used, "%s[%" PRIu32 ",%u,%u,%" PRIu32 ",%u]",
+                         i ? "," : "", record.stamp, (unsigned)(record.flags & MOVEMENT_RECORD_FLAGS),
+                         (unsigned)movement_record_heart(record).automatic_bpm, history.sequences[i], history.ordinal[i]);
     }
-    chunk[used++] = ']';
-    esp_err_t error = httpd_resp_send_chunk(request, chunk, used);
-    return error == ESP_OK ? httpd_resp_send_chunk(request, NULL, 0) : error;
+    snprintf(body + used, sizeof(body) - used, "]}");
+    return httpd_resp_sendstr(request, body);
 }
 
 static esp_err_t send_import_status(httpd_req_t *request)
@@ -256,6 +280,7 @@ static esp_err_t send_import_status(httpd_req_t *request)
         [MOVEMENT_IMPORT_CANCELLING] = "cancelling", [MOVEMENT_IMPORT_SAVED] = "saved",
         [MOVEMENT_IMPORT_NO_CHANGES] = "no_changes", [MOVEMENT_IMPORT_FULL] = "full",
         [MOVEMENT_IMPORT_FAILED] = "failed", [MOVEMENT_IMPORT_CANCELLED] = "cancelled",
+        [MOVEMENT_IMPORT_INVALID] = "invalid",
     };
     movement_import_status_t status = atomic_load(&s_import_status);
     char body[80];
@@ -280,11 +305,20 @@ static esp_err_t export_backup(httpd_req_t *request)
     if (!check_file_request(request)) {
         return ESP_FAIL;
     }
-    bool td = strcmp(request->uri, "/backup/td") == 0;
+    movement_backup_format_t format = MOVEMENT_BACKUP_YUNJI;
+    if (strcmp(request->uri, "/backup/td/full") == 0) {
+        format = MOVEMENT_BACKUP_TD;
+    } else if (strcmp(request->uri, "/backup/td") == 0) {
+        format = MOVEMENT_BACKUP_TD_HEART;
+    }
     httpd_resp_set_type(request, "application/octet-stream");
-    httpd_resp_set_hdr(request, "Content-Disposition", td ?
-        "attachment; filename=passport-td-heart.tdbak" : "attachment; filename=passport-yd.tdbak");
-    if (!movement_backup_stream(s_log, s_monitor, td, send_backup_chunk, request)) {
+    static const char *const downloads[] = {
+        [MOVEMENT_BACKUP_YUNJI] = "attachment; filename=passport-yd.tdbak",
+        [MOVEMENT_BACKUP_TD] = "attachment; filename=passport-td.tdbak",
+        [MOVEMENT_BACKUP_TD_HEART] = "attachment; filename=passport-td-heart.tdbak",
+    };
+    httpd_resp_set_hdr(request, "Content-Disposition", downloads[format]);
+    if (!movement_backup_stream(s_log, s_monitor, format, send_backup_chunk, request)) {
         return ESP_FAIL;
     }
     esp_err_t error = httpd_resp_send_chunk(request, NULL, 0);
@@ -292,6 +326,37 @@ static esp_err_t export_backup(httpd_req_t *request)
         atomic_store(&s_event, MOVEMENT_TRANSFER_EXPORTED);
     }
     return error;
+}
+
+static bool receive_backup_chunk(void *context, uint8_t *data, size_t size)
+{
+    return receive_body(context, (char *)data, size);
+}
+
+static esp_err_t stage_backup(httpd_req_t *request, size_t size)
+{
+    uint8_t bytes[1024];
+    if (!receive_body(request, (char *)bytes, MOVEMENT_BACKUP_HEADER_SIZE)) {
+        return reply_error(request, "408 Request Timeout", incomplete_file);
+    }
+    if (!movement_backup_buffer_size(bytes, size)) {
+        return reply_error(request, "400 Bad Request", invalid_file);
+    }
+    if (movement_backup_stage_begin(size) != ESP_OK ||
+        movement_backup_stage_write(0, bytes, MOVEMENT_BACKUP_HEADER_SIZE) != ESP_OK) {
+        return reply_error(request, "503 Service Unavailable", staging_failed);
+    }
+    for (size_t offset = MOVEMENT_BACKUP_HEADER_SIZE; offset < size;) {
+        size_t length = size - offset < sizeof(bytes) ? size - offset : sizeof(bytes);
+        if (!receive_body(request, (char *)bytes, length)) {
+            return reply_error(request, "408 Request Timeout", incomplete_file);
+        }
+        if (movement_backup_stage_write(offset, bytes, length) != ESP_OK) {
+            return reply_error(request, "503 Service Unavailable", staging_failed);
+        }
+        offset += length;
+    }
+    return ESP_OK;
 }
 
 static esp_err_t import_backup(httpd_req_t *request)
@@ -303,30 +368,26 @@ static esp_err_t import_backup(httpd_req_t *request)
     if (size < MOVEMENT_BACKUP_HEADER_SIZE || size > MOVEMENT_BACKUP_MAX_SIZE) {
         return reply_error(request, "400 Bad Request", invalid_size);
     }
-    uint8_t header[MOVEMENT_BACKUP_HEADER_SIZE];
-    if (!receive_body(request, (char *)header, sizeof(header))) {
-        return reply_error(request, "408 Request Timeout", incomplete_file);
-    }
-    size_t capacity = movement_backup_buffer_size(header, size);
-    if (!capacity) {
-        return reply_error(request, "400 Bad Request", invalid_file);
-    }
-    uint8_t *data = malloc(capacity);
-    if (!data) {
-        return reply_error(request, "503 Service Unavailable", out_of_memory);
-    }
-    memcpy(data, header, sizeof(header));
-    if (!receive_body(request, (char *)data + sizeof(header), size - sizeof(header))) {
-        free(data);
-        return reply_error(request, "408 Request Timeout", incomplete_file);
-    }
-    movement_backup_bundle_t upload;
-    if (!movement_backup_read_bundle(data, size, &upload)) {
-        free(data);
-        return reply_error(request, "400 Bad Request", invalid_file);
+    movement_transfer_upload_t upload = {0};
+    if (movement_backup_stage_available()) {
+        if (stage_backup(request, size) != ESP_OK) {
+            return ESP_FAIL;
+        }
+        upload.staged_size = size;
+    } else {
+        switch (movement_backup_load(size, receive_backup_chunk, request, &upload.bundle)) {
+        case MOVEMENT_BACKUP_LOAD_INVALID:
+            return reply_error(request, "400 Bad Request", invalid_file);
+        case MOVEMENT_BACKUP_LOAD_INCOMPLETE:
+            return reply_error(request, "408 Request Timeout", incomplete_file);
+        case MOVEMENT_BACKUP_LOAD_NO_MEMORY:
+            return reply_error(request, "503 Service Unavailable", out_of_memory);
+        case MOVEMENT_BACKUP_LOAD_OK:
+            break;
+        }
     }
     if (!accepting_requests()) {
-        movement_backup_free_bundle(&upload);
+        movement_backup_free_bundle(&upload.bundle);
         return reply_error(request, "409 Conflict", closed_transfer);
     }
 
@@ -366,6 +427,9 @@ static esp_err_t act_on_import(httpd_req_t *request)
         bool save = action[0] == 's';
         if (save && !check_storage(request)) {
             return ESP_FAIL;
+        }
+        if (save && !accept_write()) {
+            return reply_error(request, "409 Conflict", closed_transfer);
         }
         atomic_store(&s_import_status, save ? MOVEMENT_IMPORT_SAVING : MOVEMENT_IMPORT_CANCELLING);
         atomic_store(&s_event, save ? MOVEMENT_TRANSFER_IMPORT_CONFIRMED : MOVEMENT_TRANSFER_IMPORT_CANCELLED);
@@ -444,6 +508,9 @@ static esp_err_t change_record(httpd_req_t *request)
         !movement_log_contains(s_log, change.sequence)) {
         return reply_error(request, "409 Conflict", stale_record);
     }
+    if (!accept_write()) {
+        return reply_error(request, "409 Conflict", closed_transfer);
+    }
     s_record_change = change;
     ++s_record_ticket;
     atomic_store(&s_record_status, RECORD_WORKING);
@@ -493,6 +560,7 @@ static esp_err_t start_server(void)
         {.uri = "/record", .method = HTTP_POST, .handler = change_record},
         {.uri = "/backup", .method = HTTP_GET, .handler = export_backup},
         {.uri = "/backup/td", .method = HTTP_GET, .handler = export_backup},
+        {.uri = "/backup/td/full", .method = HTTP_GET, .handler = export_backup},
         {.uri = "/restore", .method = HTTP_POST, .handler = import_backup},
         {.uri = "/restore", .method = HTTP_GET, .handler = serve_import_status},
         {.uri = "/restore/action", .method = HTTP_POST, .handler = act_on_import},
@@ -605,7 +673,7 @@ static esp_err_t prepare_network(void)
 esp_err_t movement_transfer_start(const movement_log_t *log, const movement_log_t *monitor, bool needs_clock,
                                   char ssid[MOVEMENT_TRANSFER_SSID_SIZE])
 {
-    if (s_server || s_ap || s_wifi_initialized || s_upload.details || s_dns_socket >= 0) {
+    if (s_server || s_ap || s_wifi_initialized || s_upload.bundle.details || s_upload.staged_size || s_dns_socket >= 0) {
         return ESP_ERR_INVALID_STATE;
     }
     uint8_t mac[6];
@@ -654,7 +722,7 @@ esp_err_t movement_transfer_start(const movement_log_t *log, const movement_log_
     atomic_store(&s_event, MOVEMENT_TRANSFER_ACTIVE);
     atomic_store(&s_needs_clock, needs_clock);
     movement_transfer_set_import_status(MOVEMENT_IMPORT_IDLE, 0);
-    atomic_store(&s_accepting, true);
+    atomic_store(&s_access, TRANSFER_OPEN);
     error = start_server();
     if (error != ESP_OK) {
         return error;
@@ -699,10 +767,10 @@ bool movement_transfer_take_clock(movement_clock_sample_t *sample)
     return true;
 }
 
-movement_backup_bundle_t movement_transfer_take_upload(void)
+movement_transfer_upload_t movement_transfer_take_upload(void)
 {
-    movement_backup_bundle_t upload = s_upload;
-    s_upload = (movement_backup_bundle_t){0};
+    movement_transfer_upload_t upload = s_upload;
+    s_upload = (movement_transfer_upload_t){0};
     return upload;
 }
 
@@ -721,6 +789,7 @@ void movement_transfer_finish_record_change(bool changed)
     if (changed) {
         movement_transfer_records_changed();
     }
+    atomic_fetch_and(&s_access, ~TRANSFER_WRITING);
     atomic_store(&s_record_status, changed ? RECORD_SAVED : RECORD_FAILED);
 }
 
@@ -735,9 +804,17 @@ void movement_transfer_set_import_status(movement_import_status_t status, unsign
     atomic_store(&s_import_status, status);
 }
 
+void movement_transfer_finish_import(movement_import_status_t status, unsigned count)
+{
+    atomic_fetch_and(&s_access, ~TRANSFER_WRITING);
+    movement_transfer_set_import_status(status, count);
+}
+
 esp_err_t movement_transfer_stop(void)
 {
-    atomic_store(&s_accepting, false);
+    if (!movement_transfer_request_stop()) {
+        return ESP_ERR_INVALID_STATE;
+    }
     if (s_dns_socket >= 0) {
         close(s_dns_socket);
         s_dns_socket = -1;
@@ -772,7 +849,8 @@ esp_err_t movement_transfer_stop(void)
         esp_netif_destroy_default_wifi(s_ap);
         s_ap = NULL;
     }
-    movement_backup_free_bundle(&s_upload);
+    movement_backup_free_bundle(&s_upload.bundle);
+    s_upload.staged_size = 0;
     atomic_store(&s_clock_pending, false);
     s_log = s_monitor = NULL;
     return ESP_OK;

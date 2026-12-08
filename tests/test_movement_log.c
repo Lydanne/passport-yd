@@ -116,6 +116,34 @@ static void test_filtered_pagination_at_equal_times(void)
     const movement_range_t narrow = {.start = 10, .end = 11};
     history = movement_history(&log, narrow, MOVEMENT_FILTER_CONTRACTION, 0);
     assert(history.count == 3 && history.ordinal[0] == 4 && history.ordinal[2] == 2);
+
+    history = movement_web_history(&log, movement_day_range(0), MOVEMENT_FILTER_ALL, 1);
+    assert(history.page == 1 && history.total == 9 && history.count == 1);
+    assert(history.records[0].stamp == 5 && history.ordinal[0] == 1);
+    history = movement_web_history(&log, movement_day_range(0), MOVEMENT_FILTER_CONTRACTION, 1);
+    assert(history.page == 0 && history.total == 4 && history.count == 4);
+    assert(history.ordinal[0] == 4 && history.ordinal[3] == 1);
+}
+
+static void test_historical_day_spans_and_jumps(void)
+{
+    movement_log_t log = {0};
+    const uint32_t day = 4 * MOVEMENT_DAY;
+    assert(movement_log_append(&log, fetal(day + 8 * MOVEMENT_HOUR + 12)));
+    assert(movement_log_append(&log, fetal(day + 3 * MOVEMENT_HOUR + 7)));
+    assert(movement_log_append(&log, (movement_record_t){day + 5 * MOVEMENT_HOUR, MOVEMENT_CONTRACTION}));
+    assert(movement_log_append(&log, fetal(2 * MOVEMENT_DAY)));
+    assert(movement_log_append(&log, fetal(7 * MOVEMENT_DAY)));
+
+    movement_stats_t stats = movement_range_stats(&log, movement_day_range(4), MOVEMENT_HOUR);
+    assert(stats.fetal_peak == 1 && stats.fetal_peak_bin == 3);
+    assert(stats.first[MOVEMENT_FETAL] == day + 3 * MOVEMENT_HOUR + 7);
+    assert(stats.last[MOVEMENT_FETAL] == day + 8 * MOVEMENT_HOUR + 12);
+    assert(stats.first[MOVEMENT_CONTRACTION] == stats.last[MOVEMENT_CONTRACTION]);
+    int next;
+    assert(movement_adjacent_day(&log, 4, false, &next) && next == 2);
+    assert(movement_adjacent_day(&log, 4, true, &next) && next == 7);
+    assert(!movement_adjacent_day(&log, 7, true, &next));
 }
 
 static void test_record_guard_window(void)
@@ -214,11 +242,14 @@ static void test_heart_entries_in_details_and_statistics(void)
 
     movement_home_stats_t home = movement_home_stats(&log, 60);
     assert(home.today[MOVEMENT_FETAL] == 1 && home.today[MOVEMENT_CONTRACTION] == 1);
-    assert(home.latest[MOVEMENT_FETAL].stamp == 10);
+    assert(home.latest[MOVEMENT_FETAL].stamp == 40 && movement_record_heart(home.latest[MOVEMENT_FETAL]).movement_saved);
+    home = movement_home_stats(&log, MOVEMENT_DAY + 60);
+    assert(home.yesterday[MOVEMENT_FETAL] == 1 && home.yesterday[MOVEMENT_CONTRACTION] == 1);
     assert(movement_log_record_wait(&log, 60, MOVEMENT_FETAL) == 10);
     movement_range_t day = movement_day_range(0);
     movement_stats_t stats = movement_range_stats(&log, day, MOVEMENT_HOUR);
     assert(stats.total[MOVEMENT_FETAL] == 1 && stats.total[MOVEMENT_CONTRACTION] == 1);
+    assert(stats.first[MOVEMENT_FETAL] == 10 && stats.last[MOVEMENT_FETAL] == 10);
     movement_history_t detail = movement_history(&log, day, MOVEMENT_FILTER_FETAL, 0);
     assert(detail.count == 2 && detail.records[0].stamp == 40 && detail.ordinal[0] == 2);
     assert(movement_record_heart(detail.records[0]).automatic_bpm == 140);
@@ -265,6 +296,7 @@ int main(void)
     test_calendar();
     test_aggregates();
     test_filtered_pagination_at_equal_times();
+    test_historical_day_spans_and_jumps();
     test_record_guard_window();
     test_capacity_and_restart();
     test_bad_restore();

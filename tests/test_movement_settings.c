@@ -10,10 +10,10 @@ static void test_selection(void)
     const movement_setting_field_t down[] = {
         MOVEMENT_SETTING_VOLUME, MOVEMENT_SETTING_BRIGHTNESS, MOVEMENT_SETTING_RECORD_GUARD,
         MOVEMENT_SETTING_HOURLY_REFERENCE, MOVEMENT_SETTING_DAILY_REFERENCE,
-        MOVEMENT_SETTING_CLEAR, MOVEMENT_SETTING_CLOCK, MOVEMENT_SETTING_THEME,
+        MOVEMENT_SETTING_SAVE, MOVEMENT_SETTING_CLEAR, MOVEMENT_SETTING_CLOCK, MOVEMENT_SETTING_THEME,
     };
     const movement_setting_field_t up[] = {
-        MOVEMENT_SETTING_CLOCK, MOVEMENT_SETTING_CLEAR, MOVEMENT_SETTING_DAILY_REFERENCE,
+        MOVEMENT_SETTING_CLOCK, MOVEMENT_SETTING_CLEAR, MOVEMENT_SETTING_SAVE, MOVEMENT_SETTING_DAILY_REFERENCE,
         MOVEMENT_SETTING_HOURLY_REFERENCE, MOVEMENT_SETTING_RECORD_GUARD,
         MOVEMENT_SETTING_BRIGHTNESS, MOVEMENT_SETTING_VOLUME, MOVEMENT_SETTING_THEME,
     };
@@ -94,6 +94,8 @@ static void test_values_and_actions(void)
     movement_settings_arrow(&editor, &settings, true, false);
     assert(movement_settings_confirm(&editor) == MOVEMENT_SETTINGS_OPEN_CLEAR && !editor.editing);
     assert(settings.volume == 0 && settings.brightness == MOVEMENT_BRIGHTNESS_MIN && settings.record_guard_disabled);
+    movement_settings_arrow(&editor, &settings, true, false);
+    assert(movement_settings_confirm(&editor) == MOVEMENT_SETTINGS_SAVE && !editor.editing);
 }
 
 static void test_references(void)
@@ -143,7 +145,7 @@ static void test_heart_settings(void)
     assert(movement_settings_arrow(&editor, &settings, true, true) && settings.heart_min_coverage_seconds == 20);
     movement_settings_confirm(&editor);
     movement_settings_arrow(&editor, &settings, false, false);
-    assert(movement_settings_confirm(&editor) == MOVEMENT_SETTINGS_SAVE_HEART && !editor.editing);
+    assert(movement_settings_confirm(&editor) == MOVEMENT_SETTINGS_SAVE && !editor.editing);
     movement_settings_arrow(&editor, &settings, false, false);
     assert(movement_settings_confirm(&editor) == MOVEMENT_SETTINGS_OPEN_CLEAR && !editor.editing);
     movement_settings_arrow(&editor, &settings, false, false);

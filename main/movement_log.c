@@ -356,12 +356,16 @@ movement_home_stats_t movement_home_stats(const movement_log_t *log, uint32_t no
     movement_range_t recent = movement_recent_range(now);
     for (unsigned i = 0; i < log->count; ++i) {
         movement_record_t record = movement_log_record(log, i);
-        if (movement_record_is_heart(record)) {
+        if (!movement_record_visible_in_details(record)) {
             continue;
         }
         movement_kind_t kind = movement_record_kind(record);
-        result.today[kind] += record.stamp / MOVEMENT_DAY == today;
-        result.recent_hour[kind] += record.stamp >= recent.start && record.stamp < recent.end;
+        if (!movement_record_is_heart(record)) {
+            uint32_t day = record.stamp / MOVEMENT_DAY;
+            result.today[kind] += day == today;
+            result.yesterday[kind] += day + 1 == today;
+            result.recent_hour[kind] += record.stamp >= recent.start && record.stamp < recent.end;
+        }
         if (!result.has_latest[kind] || record.stamp > result.latest[kind].stamp) {
             result.has_latest[kind] = true;
             result.latest[kind] = record;
@@ -387,10 +391,17 @@ movement_stats_t movement_range_stats(const movement_log_t *log, movement_range_
         movement_kind_t kind = movement_record_kind(record);
         unsigned bin = (record.stamp - range.start) / bin_seconds;
         unsigned count = ++stats.bins[kind][bin];
+        if (!stats.total[kind] || record.stamp < stats.first[kind]) {
+            stats.first[kind] = record.stamp;
+        }
+        if (record.stamp > stats.last[kind]) {
+            stats.last[kind] = record.stamp;
+        }
         ++stats.total[kind];
         if (kind == MOVEMENT_FETAL) {
-            if (count > stats.fetal_peak) {
+            if (count > stats.fetal_peak || (count == stats.fetal_peak && bin < stats.fetal_peak_bin)) {
                 stats.fetal_peak = count;
+                stats.fetal_peak_bin = bin;
             }
         } else if (record.stamp >= last) {
             previous = last;
@@ -463,6 +474,25 @@ bool movement_date_bounds(const movement_log_t *log, int *oldest, int *newest)
     return true;
 }
 
+bool movement_adjacent_day(const movement_log_t *log, int day, bool forward, int *next)
+{
+    int candidate = -1;
+    for (unsigned i = 0; i < log->count; ++i) {
+        movement_record_t record = movement_log_record(log, i);
+        int recorded = (int)(record.stamp / MOVEMENT_DAY);
+        if (movement_record_visible_in_details(record) &&
+            (forward ? recorded > day && (candidate < 0 || recorded < candidate) :
+                       recorded < day && recorded > candidate)) {
+            candidate = recorded;
+        }
+    }
+    if (candidate < 0) {
+        return false;
+    }
+    *next = candidate;
+    return true;
+}
+
 static bool history_matches(movement_record_t record, uint32_t start, uint32_t end, movement_filter_t filter)
 {
     return record.stamp >= start && record.stamp < end && movement_record_visible_in_details(record) &&
@@ -478,11 +508,11 @@ static unsigned history_count(const movement_log_t *log, uint32_t start, uint32_
     return count;
 }
 
-static void insert_history_record(movement_history_t *result, unsigned journal_offsets[MOVEMENT_HISTORY_ROWS],
+static void insert_history_record(movement_history_t *result, unsigned *journal_offsets, unsigned page_size,
                                   movement_record_t record, unsigned journal_offset)
 {
     unsigned index = result->count;
-    if (index < MOVEMENT_HISTORY_ROWS) {
+    if (index < page_size) {
         ++result->count;
     } else {
         --index;
@@ -515,16 +545,16 @@ static unsigned daily_ordinal(const movement_log_t *log, movement_record_t recor
     return number;
 }
 
-movement_history_t movement_history(const movement_log_t *log, movement_range_t range,
-                                    movement_filter_t filter, unsigned page)
+static movement_history_t history_page(const movement_log_t *log, movement_range_t range,
+                                       movement_filter_t filter, unsigned page, unsigned page_size)
 {
     movement_history_t result = {.total = history_count(log, range.start, range.end, filter)};
     if (!result.total) {
         return result;
     }
-    unsigned last_page = (result.total - 1) / MOVEMENT_HISTORY_ROWS;
+    unsigned last_page = (result.total - 1) / page_size;
     result.page = page <= last_page ? page : last_page;
-    unsigned offset = result.page * MOVEMENT_HISTORY_ROWS;
+    unsigned offset = result.page * page_size;
     uint32_t first = range.start, last = range.end - 1;
     // Find the timestamp at the desired rank without allocating a copy of the journal.
     while (offset && first < last) {
@@ -536,7 +566,7 @@ movement_history_t movement_history(const movement_log_t *log, movement_range_t 
         }
     }
     unsigned skip_ties = offset ? offset - history_count(log, last + 1, range.end, filter) : 0;
-    unsigned journal_offsets[MOVEMENT_HISTORY_ROWS];
+    unsigned journal_offsets[MOVEMENT_WEB_HISTORY_ROWS];
     // When stamps tie, keep reverse insertion order, including across page boundaries.
     for (unsigned i = 0; i < log->count; ++i) {
         movement_record_t record = movement_log_record(log, i);
@@ -547,13 +577,25 @@ movement_history_t movement_history(const movement_log_t *log, movement_range_t 
             --skip_ties;
             continue;
         }
-        insert_history_record(&result, journal_offsets, record, i);
+        insert_history_record(&result, journal_offsets, page_size, record, i);
     }
     for (unsigned i = 0; i < result.count; ++i) {
         result.ordinal[i] = daily_ordinal(log, result.records[i], journal_offsets[i]);
         result.sequences[i] = log->last_sequence - journal_offsets[i];
     }
     return result;
+}
+
+movement_history_t movement_history(const movement_log_t *log, movement_range_t range,
+                                    movement_filter_t filter, unsigned page)
+{
+    return history_page(log, range, filter, page, MOVEMENT_HISTORY_ROWS);
+}
+
+movement_history_t movement_web_history(const movement_log_t *log, movement_range_t range,
+                                        movement_filter_t filter, unsigned page)
+{
+    return history_page(log, range, filter, page, MOVEMENT_WEB_HISTORY_ROWS);
 }
 
 unsigned movement_heart_history(const movement_log_t *log, bool pending_only,
