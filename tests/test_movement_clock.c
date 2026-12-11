@@ -53,6 +53,28 @@ static void test_input_and_date_bounds(void)
     assert(!movement_clock_parse(digits, (size_t)length, 2000000, &clock));
 }
 
+static void test_event_uses_original_second_boundaries(void)
+{
+    const movement_clock_sample_t clock = {.stamp = MOVEMENT_DAY - 3, .started_at_us = 1000000};
+    movement_event_time_t start = {.at_us = 1900000};
+    assert(movement_clock_read(clock, start.at_us, &start.stamp, &start.subsecond_us));
+    assert(start.stamp == MOVEMENT_DAY - 3 && start.subsecond_us == 900000);
+
+    movement_event_t event = {0};
+    movement_record_t record;
+    assert(movement_event_press(&event, MOVEMENT_CONTRACTION, false, start, 0, &record) == MOVEMENT_EVENT_STARTED);
+    assert(movement_event_elapsed(&event, 1999999) == 0);
+    assert(movement_event_elapsed(&event, 2000000) == 1);
+
+    // The current clock may have been set again since the event started.
+    movement_event_time_t end = {.at_us = 4100000, .stamp = 60, .subsecond_us = 800000};
+    assert(movement_event_press(&event, MOVEMENT_CONTRACTION, true, end, 0, &record) == MOVEMENT_EVENT_SAVE);
+    uint32_t expected_end;
+    assert(movement_clock_at(clock, end.at_us, &expected_end) && expected_end == MOVEMENT_DAY);
+    assert(record.stamp == start.stamp && movement_record_duration(record) == 3);
+    assert(record.stamp + movement_record_duration(record) == expected_end);
+}
+
 static void test_manual_clock_editor(void)
 {
     movement_clock_editor_t editor = {
@@ -98,6 +120,7 @@ int main(void)
 {
     test_confirm_after_midnight();
     test_input_and_date_bounds();
+    test_event_uses_original_second_boundaries();
     test_manual_clock_editor();
     puts("Movement phone clock synchronization and manual editing: PASS");
     return 0;

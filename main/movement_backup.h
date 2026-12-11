@@ -18,7 +18,7 @@ typedef struct {
     movement_record_t *details;
     movement_record_t *monitor;
     unsigned detail_count, monitor_count;
-    bool monitor_allocated;
+    bool monitor_allocated, td_fetal_projection;
 } movement_backup_bundle_t;
 
 // Decodes in the received allocation and takes ownership only on success.
@@ -37,9 +37,10 @@ movement_backup_load_t movement_backup_load(size_t size, movement_backup_receive
                                             movement_backup_bundle_t *bundle);
 
 // Read a validated backup in entry order without allocating a decoded journal.
-typedef bool (*movement_backup_visit_t)(void *context, movement_record_t record, bool monitor, unsigned index);
+typedef bool (*movement_backup_visit_t)(void *context, movement_record_t record, bool monitor,
+                                        unsigned index, bool td_fetal_projection);
 bool movement_backup_scan(const uint8_t *data, size_t size, movement_backup_visit_t visit, void *context);
-movement_record_t movement_backup_match_key(movement_record_t record);
+movement_record_t movement_backup_match_key(movement_record_t record, bool td_fetal_projection);
 
 typedef bool (*movement_backup_send_t)(void *context, const uint8_t *data, size_t size);
 typedef enum {
@@ -66,6 +67,8 @@ typedef struct {
 // Identical entries keep the larger occurrence count and preserve local movement review decisions.
 movement_backup_merge_t movement_backup_missing(const movement_log_t *log, movement_record_t *records,
                                                  unsigned count, unsigned *missing);
+// TD keeps only the start of each manual fetal event. Match that projection without changing local details.
+movement_backup_merge_t movement_backup_missing_details(const movement_log_t *log, movement_backup_bundle_t *bundle);
 // Carry forward confirmed status for matching monitoring records without creating detail copies.
 movement_backup_merge_t movement_backup_missing_monitor(const movement_log_t *log, movement_record_t *records,
                                                          unsigned count, unsigned *missing,

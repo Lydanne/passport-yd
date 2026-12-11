@@ -300,10 +300,12 @@ typedef struct {
     unsigned details, monitor;
 } scan_check_t;
 
-static bool matches_decoded_record(void *context, movement_record_t record, bool monitor, unsigned index)
+static bool matches_decoded_record(void *context, movement_record_t record, bool monitor, unsigned index,
+                                   bool td_fetal_projection)
 {
     scan_check_t *check = context;
     const movement_backup_bundle_t *bundle = check->bundle;
+    assert(td_fetal_projection == bundle->td_fetal_projection);
     unsigned *seen = monitor ? &check->monitor : &check->details;
     assert(index == (*seen)++);
     assert(index < (monitor ? bundle->monitor_count : bundle->detail_count));
@@ -317,6 +319,73 @@ static void verify_scan_matches_bundle(const uint8_t *bytes, size_t size, const 
     scan_check_t check = {.bundle = bundle};
     assert(movement_backup_scan(bytes, size, matches_decoded_record, &check));
     assert(check.details == bundle->detail_count && check.monitor == bundle->monitor_count);
+}
+
+static void preserves_timed_events_in_full_backups(void)
+{
+    log = (movement_log_t){0};
+    static movement_log_t monitor;
+    const movement_record_t expected[] = {
+        {10, MOVEMENT_RECORD_STRONG},
+        movement_record_with_duration(20, MOVEMENT_FETAL, 0),
+        movement_record_with_duration(30, MOVEMENT_CONTRACTION, 5000),
+    };
+    for (unsigned i = 0; i < sizeof(expected) / sizeof(*expected); ++i) {
+        assert(movement_log_append(&log, expected[i]));
+    }
+    unsigned count;
+    size_t size = movement_backup_size(&log);
+    assert(movement_backup_write(&log, data, size));
+    assert(movement_backup_read(data, size, roundtrip, MOVEMENT_CAPACITY, &count) && count == 3);
+    assert(!memcmp(roundtrip, expected, sizeof(expected)));
+
+    stream_length = 0;
+    assert(movement_backup_stream(&log, &monitor, MOVEMENT_BACKUP_YUNJI, receive_stream, NULL));
+    movement_backup_bundle_t bundle = decode_bundle(data, stream_length);
+    assert(bundle.detail_count == 3 && !bundle.monitor_count && !memcmp(bundle.details, expected, sizeof(expected)));
+    verify_scan_matches_bundle(data, stream_length, &bundle);
+    unsigned missing;
+    assert(movement_backup_missing(&log, bundle.details, bundle.detail_count, &missing) == MOVEMENT_BACKUP_MERGE_OK);
+    assert(!missing);
+    movement_backup_free_bundle(&bundle);
+
+    stream_length = 0;
+    assert(movement_backup_stream(&log, &monitor, MOVEMENT_BACKUP_TD, receive_stream, NULL));
+    assert(movement_backup_read(data, stream_length, roundtrip, MOVEMENT_CAPACITY, &count) && count == 2);
+    assert(roundtrip[1].stamp == 20 && movement_record_duration(roundtrip[1]) == MOVEMENT_DURATION_UNKNOWN);
+}
+
+static void merges_td_projections_by_occurrence(void)
+{
+    log = (movement_log_t){0};
+    static movement_log_t source, monitor;
+    const movement_record_t first = movement_record_with_duration(20, MOVEMENT_FETAL, 12);
+    const movement_record_t second = movement_record_with_duration(20, MOVEMENT_FETAL, 25);
+    const movement_record_t third = movement_record_with_duration(20, MOVEMENT_FETAL, 50);
+    assert(movement_log_append(&log, first) && movement_log_append(&log, second));
+    assert(movement_log_append(&source, first) && movement_log_append(&source, second));
+    assert(movement_log_append(&source, third));
+
+    stream_length = 0;
+    assert(movement_backup_stream(&source, &monitor, MOVEMENT_BACKUP_TD, receive_stream, NULL));
+    movement_backup_bundle_t bundle = decode_bundle(data, stream_length);
+    assert(bundle.td_fetal_projection && bundle.detail_count == 3);
+    verify_scan_matches_bundle(data, stream_length, &bundle);
+    assert(movement_backup_missing_details(&log, &bundle) == MOVEMENT_BACKUP_MERGE_OK);
+    assert(bundle.detail_count == 1 && bundle.details[0].stamp == 20 && bundle.details[0].flags == MOVEMENT_FETAL);
+    movement_backup_free_bundle(&bundle);
+    assert(movement_record_duration(movement_log_record(&log, 0)) == 25);
+    assert(movement_record_duration(movement_log_record(&log, 1)) == 12);
+
+    // A full backup can contain a distinct timed event and a point entry at the same second.
+    assert(movement_log_append(&source, (movement_record_t){.stamp = 20, .flags = MOVEMENT_FETAL}));
+    stream_length = 0;
+    assert(movement_backup_stream(&source, &monitor, MOVEMENT_BACKUP_YUNJI, receive_stream, NULL));
+    bundle = decode_bundle(data, stream_length);
+    assert(!bundle.td_fetal_projection);
+    assert(movement_backup_missing_details(&log, &bundle) == MOVEMENT_BACKUP_MERGE_OK);
+    assert(bundle.detail_count == 2 && bundle.details[0].flags == third.flags && bundle.details[1].flags == MOVEMENT_FETAL);
+    movement_backup_free_bundle(&bundle);
 }
 
 static void writes_td_compatible_details_and_monitor(void)
@@ -341,6 +410,8 @@ static void writes_td_compatible_details_and_monitor(void)
     assert(bundle.details[1].stamp == copy.stamp && bundle.details[1].flags == copy.flags);
     assert(bundle.monitor[0].stamp == original.stamp && bundle.monitor[0].flags == original.flags);
     verify_scan_matches_bundle(data, stream_length, &bundle);
+    assert(bundle.td_fetal_projection);
+    assert(movement_backup_missing_details(&log, &bundle) == MOVEMENT_BACKUP_MERGE_OK && !bundle.detail_count);
     movement_backup_free_bundle(&bundle);
 
     assert(movement_log_undo(&log));
@@ -412,6 +483,8 @@ int main(void)
     reads_passport_td_heart_backups();
     preserves_review_on_mixed_backup_import();
     restores_journals_independently();
+    preserves_timed_events_in_full_backups();
+    merges_td_projections_by_occurrence();
     distinguishes_the_two_version_eight_formats();
     writes_td_compatible_details_and_monitor();
     receives_full_td_export_in_chunks();

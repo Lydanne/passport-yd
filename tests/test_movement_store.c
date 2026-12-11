@@ -836,6 +836,8 @@ static void test_typed_records_at_sequence_limit(void)
     assert(reboot() == ESP_OK && log.count == 1 && log.last_sequence == legacy_sequence);
     assert(!movement_log_record(&log, 0).flags);
 
+    movement_record_t timed = movement_record_with_duration(22, MOVEMENT_CONTRACTION, 60);
+    assert(movement_store_import(&log, &timed, 1) == ESP_ERR_INVALID_SIZE && !marker_present);
     const movement_record_t mixed[] = {{0, MOVEMENT_CONTRACTION}, {20, MOVEMENT_RECORD_STRONG}};
     assert(movement_store_import(&log, mixed, 2) == ESP_OK);
     assert(reboot() == ESP_OK && log.count == 3 && log.last_sequence == UINT32_MAX);
@@ -863,6 +865,26 @@ static esp_err_t reboot_both(void)
 {
     esp_err_t error = reboot();
     return error == ESP_OK ? movement_monitor_store_open(&monitor, &log) : error;
+}
+
+static void test_timed_record_persistence(void)
+{
+    reset_journals();
+    uint32_t before = MOVEMENT_CAPACITY - 1;
+    flash_records[movement_slot(before)] = (uint64_t)before << 32 | 8;
+    assert(reboot() == ESP_OK && log.last_sequence == before);
+    assert(movement_store_append(&log, movement_record_with_duration(10, MOVEMENT_FETAL, 0)) == ESP_OK);
+    assert(movement_store_append(&log, movement_record_with_duration(11, MOVEMENT_CONTRACTION, 5000)) == ESP_OK);
+    assert(reboot() == ESP_OK && log.count == 3 && log.last_sequence == before + 2);
+    movement_record_t instant = movement_log_record(&log, 1);
+    assert(instant.stamp == 10 && movement_record_duration(instant) == 0);
+    assert(movement_record_duration(movement_log_record(&log, 2)) == MOVEMENT_DURATION_UNKNOWN);
+    assert(movement_store_update_time(&log, before + 2, 17) == ESP_OK);
+    assert(movement_store_delete(&log, before + 1) == ESP_OK);
+    assert(reboot() == ESP_OK && log.count == 2 && log.last_sequence == before + 1);
+    movement_record_t timed = movement_log_record(&log, 0);
+    assert(timed.stamp == 17 && movement_record_kind(timed) == MOVEMENT_CONTRACTION);
+    assert(movement_record_duration(timed) == 5000);
 }
 
 static void test_copy_edit_delete_and_clear_monitor(void)
@@ -1089,7 +1111,7 @@ static void test_flash_stage_import(void)
     movement_heart_record_t reviewed = movement_record_heart(pending);
     reviewed.movement_saved = true;
     movement_record_t confirmed = movement_record_with_heart(pending.stamp, reviewed);
-    assert(movement_log_append(&source, (movement_record_t){20, MOVEMENT_CONTRACTION | MOVEMENT_RECORD_STRONG}));
+    assert(movement_log_append(&source, movement_record_with_duration(20, MOVEMENT_CONTRACTION, 62)));
     assert(movement_log_append(&source, movement_record_as_detail(confirmed)));
     assert(movement_log_append(&source_monitor, confirmed));
     assert(movement_log_append(&source_monitor, pending));
@@ -1108,10 +1130,36 @@ static void test_flash_stage_import(void)
     assert(reboot_both() == ESP_OK && !bundle_present && !log.count && monitor.count == 1);
     assert(movement_backup_stage_apply(&log, &monitor, &plan) == ESP_OK);
     assert(reboot_both() == ESP_OK && log.count == 2 && monitor.count == 2);
+    assert(movement_record_duration(movement_log_record(&log, 1)) == 62);
     assert(movement_record_heart(movement_log_record(&monitor, 1)).movement_saved);
     assert(!movement_record_heart(movement_log_record(&monitor, 0)).movement_saved);
     assert(movement_backup_stage_prepare(size, &log, &monitor, &plan) == ESP_OK);
     assert(!plan.details && !plan.monitor && !plan.reviews.count);
+}
+
+static void test_flash_stage_td_projection(void)
+{
+    reset_journals();
+    assert(reboot_both() == ESP_OK);
+    assert(movement_store_append(&log, movement_record_with_duration(20, MOVEMENT_FETAL, 62)) == ESP_OK);
+    assert(movement_store_append(&log, movement_record_with_duration(20, MOVEMENT_FETAL, 41)) == ESP_OK);
+
+    size_t size = MOVEMENT_BACKUP_HEADER_SIZE + 2 * sizeof(uint32_t);
+    size_t sent = 0;
+    assert(movement_backup_stage_begin(size) == ESP_OK);
+    assert(movement_backup_stream(&log, &monitor, MOVEMENT_BACKUP_TD, upload_chunk, &sent) && sent == size);
+    movement_backup_plan_t plan;
+    assert(movement_backup_stage_prepare(size, &log, &monitor, &plan) == ESP_OK);
+    assert(plan.details == 0 && log.count == 2);
+
+    assert(movement_store_undo(&log) == ESP_OK);
+    assert(movement_backup_stage_prepare(size, &log, &monitor, &plan) == ESP_OK);
+    assert(plan.details == 1);
+    assert(movement_backup_stage_apply(&log, &monitor, &plan) == ESP_OK);
+    assert(reboot_both() == ESP_OK && log.count == 2);
+    assert(movement_record_duration(movement_log_record(&log, 1)) == 62);
+    assert(movement_record_duration(movement_log_record(&log, 0)) == MOVEMENT_DURATION_UNKNOWN);
+    assert(movement_backup_stage_prepare(size, &log, &monitor, &plan) == ESP_OK && !plan.details);
 }
 
 static void test_bundle_rolls_back_both_journals(void)
@@ -1176,6 +1224,7 @@ int main(void)
     test_wraparound_preserves_existing_slots();
     test_clear_records();
     test_typed_records_at_sequence_limit();
+    test_timed_record_persistence();
     test_copy_edit_delete_and_clear_monitor();
     test_migrate_td_keys_and_yunji_mixed_records();
     test_monitor_ring_does_not_replace_details();
@@ -1184,6 +1233,7 @@ int main(void)
     test_recovers_td_partition_imports();
     test_td_clear_replays_and_legacy_monitor_stays_selected();
     test_flash_stage_import();
+    test_flash_stage_td_projection();
     test_bundle_rolls_back_both_journals();
     test_bundle_replays_review_without_copying_twice();
     puts("Movement storage settings, import, clear, interruption recovery and wraparound: PASS");

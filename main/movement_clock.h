@@ -20,6 +20,8 @@ typedef struct {
 bool movement_clock_parse(const char *data, size_t length, int64_t received_at_us,
                           movement_clock_sample_t *sample);
 bool movement_clock_at(movement_clock_sample_t sample, int64_t at_us, uint32_t *stamp);
+// Returns the civil second and, when requested, the microseconds since it began.
+bool movement_clock_read(movement_clock_sample_t sample, int64_t at_us, uint32_t *stamp, uint32_t *subsecond_us);
 
 void movement_clock_arrow(movement_clock_editor_t *editor, bool up, bool held);
 // Return true when OK activates the save row.

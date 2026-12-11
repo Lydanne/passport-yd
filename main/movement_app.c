@@ -60,6 +60,7 @@ static struct {
     uint32_t sequence;
     int64_t at;
 } s_last_manual_record[MOVEMENT_KIND_COUNT];
+static movement_event_t s_events[MOVEMENT_KIND_COUNT];
 static uint32_t s_clock_seed;
 static movement_clock_sample_t s_clock;
 static movement_heart_session_t s_heart_session;
@@ -113,16 +114,21 @@ static bool store_result(esp_err_t error)
     return false;
 }
 
-static bool clock_at(int64_t at, uint32_t *stamp)
+static bool clock_read(int64_t at, uint32_t *stamp, uint32_t *subsecond_us)
 {
     if (!s_view.clock_ready || at < s_clock.started_at_us) {
         return false;
     }
-    if (!movement_clock_at(s_clock, at, stamp)) {
+    if (!movement_clock_read(s_clock, at, stamp, subsecond_us)) {
         s_view.clock_ready = false;
         return false;
     }
     return true;
+}
+
+static bool clock_at(int64_t at, uint32_t *stamp)
+{
+    return clock_read(at, stamp, NULL);
 }
 
 static bool set_clock(movement_clock_sample_t sample, int64_t at)
@@ -361,8 +367,7 @@ static esp_err_t prepare_backup(void)
         return movement_backup_stage_prepare(s_pending_backup.staged_size, &s_log, &s_monitor, &s_import_plan);
     }
     movement_backup_bundle_t *bundle = &s_pending_backup.bundle;
-    movement_backup_merge_t merge = movement_backup_missing(&s_log, bundle->details,
-                                                             bundle->detail_count, &bundle->detail_count);
+    movement_backup_merge_t merge = movement_backup_missing_details(&s_log, bundle);
     if (merge == MOVEMENT_BACKUP_MERGE_OK) {
         merge = movement_backup_missing_monitor(&s_monitor, bundle->monitor, bundle->monitor_count,
                                                 &bundle->monitor_count, &s_import_plan.reviews);
@@ -566,8 +571,10 @@ static void home_action(key_action_t key)
     if (!s_view.store_ready) {
         return;
     }
-    uint32_t stamp;
-    if (!clock_at(key.received_at, &stamp)) {
+    movement_kind_t kind = key.button == BSP_BTN_UP ? MOVEMENT_FETAL : MOVEMENT_CONTRACTION;
+    movement_event_t *event = &s_events[kind];
+    movement_event_time_t time = {.at_us = key.received_at};
+    if (!event->active && !clock_read(time.at_us, &time.stamp, &time.subsecond_us)) {
         if (key.button == BSP_BTN_UP && key.held) {
             open_transfer(true);
         } else {
@@ -575,16 +582,25 @@ static void home_action(key_action_t key)
         }
         return;
     }
-    movement_kind_t kind = key.button == BSP_BTN_UP ? MOVEMENT_FETAL : MOVEMENT_CONTRACTION;
-    if (record_wait_seconds(stamp, key.received_at, kind)) {
+    unsigned wait = !event->active && !key.held ? record_wait_seconds(time.stamp, time.at_us, kind) : 0;
+    movement_record_t record;
+    switch (movement_event_press(event, kind, key.held, time, wait, &record)) {
+    case MOVEMENT_EVENT_BLOCKED:
         notice(MOVEMENT_NOTICE_RECORD_TOO_SOON);
         movement_sound_blocked(s_view.settings.volume);
         return;
+    case MOVEMENT_EVENT_STARTED:
+        notice(MOVEMENT_NOTICE_EVENT_STARTED);
+        return;
+    case MOVEMENT_EVENT_IN_PROGRESS:
+        return;
+    case MOVEMENT_EVENT_SAVE:
+        break;
     }
-    movement_record_t record = {.stamp = stamp, .flags = kind | (key.held ? MOVEMENT_RECORD_STRONG : 0)};
     if (store_result(movement_store_append(&s_log, record))) {
         s_last_manual_record[kind].sequence = s_log.last_sequence;
-        s_last_manual_record[kind].at = key.received_at;
+        s_last_manual_record[kind].at = event->active ? event->start.at_us : time.at_us;
+        *event = (movement_event_t){0};
         notice(MOVEMENT_NOTICE_SAVED);
         movement_sound_saved(s_view.settings.volume);
     }
@@ -803,6 +819,7 @@ static void clear_records(void)
     if (store_result(movement_store_clear(&s_log))) {
         for (unsigned kind = 0; kind < MOVEMENT_KIND_COUNT; ++kind) {
             s_last_manual_record[kind].sequence = 0;
+            s_events[kind] = (movement_event_t){0};
         }
         notice(MOVEMENT_NOTICE_CLEARED);
     }
@@ -1331,12 +1348,17 @@ static bool refresh_view(int64_t now, bool redraw, bool waking)
             s_view.home = movement_home_stats(&s_log, s_view.now);
         }
         for (unsigned kind = 0; kind < MOVEMENT_KIND_COUNT; ++kind) {
-            unsigned wait = s_view.clock_ready && s_view.store_ready &&
+            bool timing = s_events[kind].active;
+            uint32_t elapsed = movement_event_elapsed(&s_events[kind], now);
+            unsigned wait = !timing && s_view.clock_ready && s_view.store_ready &&
                             (s_last_manual_record[kind].sequence || s_view.home.recent_hour[kind]) ?
                             record_wait_seconds(s_view.now, now, kind) : 0;
             changed |= previous.recent_hour[kind] != s_view.home.recent_hour[kind] ||
-                       s_view.record_wait_seconds[kind] != wait;
+                       s_view.record_wait_seconds[kind] != wait || s_view.timing[kind] != timing ||
+                       s_view.elapsed_seconds[kind] != elapsed;
             s_view.record_wait_seconds[kind] = wait;
+            s_view.timing[kind] = timing;
+            s_view.elapsed_seconds[kind] = elapsed;
         }
         if (!redraw && !changed && was_set == s_view.clock_ready && previous_minute == s_view.now / 60) {
             return true;
@@ -1499,7 +1521,8 @@ void app_main(void)
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
 
     movement_idle_t idle = {.last_input_us = esp_timer_get_time()};
-    movement_page_t center_press_page = MOVEMENT_HOME;
+    movement_page_t press_page[BSP_BTN_COUNT] = {0};
+    int64_t pressed_at[BSP_BTN_COUNT] = {0};
     int64_t next_battery_sample = 0;
     int64_t rendered_second = -1;
     bool dirty = true;
@@ -1523,14 +1546,16 @@ void app_main(void)
             dirty = true;
         } else if (received) {
             bool center = input.button == BSP_BTN_OK;
-            if (center && input.event == MOVEMENT_KEY_PRESS && !(idle.pressed & (UINT32_C(1) << BSP_BTN_OK))) {
-                center_press_page = s_view.page;
+            if (input.event == MOVEMENT_KEY_PRESS && !(idle.pressed & (UINT32_C(1) << input.button))) {
+                press_page[input.button] = s_view.page;
+                pressed_at[input.button] = input.received_at;
             }
             bool allow_home_hold = center && s_view.page != MOVEMENT_HOME &&
                                    s_view.page != MOVEMENT_HEART_WAVEFORM && s_view.page != MOVEMENT_HEART_EXIT;
             action = movement_idle_key(&idle, input.button, input.event, input.received_at, allow_home_hold);
             // A screen such as phone sync may close automatically during a press.
-            if (center && center_press_page != s_view.page && action != MOVEMENT_KEY_HOME_ACTION) {
+            if ((center || s_view.page == MOVEMENT_HOME) &&
+                press_page[input.button] != s_view.page && action != MOVEMENT_KEY_HOME_ACTION) {
                 action = MOVEMENT_KEY_NONE;
             }
         } else if (movement_idle_poll_home(&idle, esp_timer_get_time())) {
@@ -1541,7 +1566,9 @@ void app_main(void)
             return_home();
             dirty = true;
         } else if (action != MOVEMENT_KEY_NONE) {
-            key_action_t key = {input.button, action == MOVEMENT_KEY_LONG_ACTION, input.received_at};
+            int64_t at = s_view.page == MOVEMENT_HOME && input.button != BSP_BTN_OK ?
+                         pressed_at[input.button] : input.received_at;
+            key_action_t key = {input.button, action == MOVEMENT_KEY_LONG_ACTION, at};
             handle_action(key);
             dirty = true;
         }

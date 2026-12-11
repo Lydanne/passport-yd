@@ -56,7 +56,7 @@ typedef enum {
     MOVEMENT_NOTICE_CLOCK_SET, MOVEMENT_NOTICE_NO_RECORD, MOVEMENT_NOTICE_INPUT_LOST,
     MOVEMENT_NOTICE_SETTINGS_SAVED, MOVEMENT_NOTICE_SETTINGS_SAVE_FAILED,
     MOVEMENT_NOTICE_CLEARED, MOVEMENT_NOTICE_RECORD_TOO_SOON,
-    MOVEMENT_NOTICE_RECORD_CHANGED, MOVEMENT_NOTICE_RECORD_DELETED,
+    MOVEMENT_NOTICE_RECORD_CHANGED, MOVEMENT_NOTICE_RECORD_DELETED, MOVEMENT_NOTICE_EVENT_STARTED,
 } movement_notice_t;
 
 typedef struct {
@@ -67,6 +67,8 @@ typedef struct {
     uint32_t now;
     movement_record_t latest;
     unsigned record_wait_seconds[MOVEMENT_KIND_COUNT];
+    bool timing[MOVEMENT_KIND_COUNT];
+    uint32_t elapsed_seconds[MOVEMENT_KIND_COUNT];
     int selected_day, week_start, week_end;
     movement_filter_t filter;
     movement_history_t history;

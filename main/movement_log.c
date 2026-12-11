@@ -219,6 +219,52 @@ bool movement_record_valid(movement_record_t record)
            (!heart.detail_only || !heart.suspected_movement || heart.movement_saved);
 }
 
+uint16_t movement_record_duration(movement_record_t record)
+{
+    return movement_record_is_timed(record) ? (record.flags >> 1) & MOVEMENT_DURATION_LIMIT :
+           MOVEMENT_DURATION_UNKNOWN;
+}
+
+movement_record_t movement_record_with_duration(uint32_t stamp, movement_kind_t kind, uint32_t seconds)
+{
+    unsigned duration = seconds < MOVEMENT_DURATION_LIMIT ? seconds : MOVEMENT_DURATION_LIMIT;
+    return (movement_record_t){.stamp = stamp, .flags = MOVEMENT_RECORD_TIMED | duration << 1 | kind};
+}
+
+uint32_t movement_event_elapsed(const movement_event_t *event, int64_t at_us)
+{
+    if (!event->active || at_us <= event->start.at_us) {
+        return 0;
+    }
+    const uint64_t second_us = 1000000;
+    uint64_t elapsed = (uint64_t)at_us - (uint64_t)event->start.at_us;
+    // Count seconds from the original civil clock boundary, including its fractional start.
+    uint64_t seconds = elapsed / second_us + (elapsed % second_us + event->start.subsecond_us) / second_us;
+    return seconds <= UINT32_MAX ? (uint32_t)seconds : UINT32_MAX;
+}
+
+movement_event_action_t movement_event_press(movement_event_t *event, movement_kind_t kind, bool held,
+                                             movement_event_time_t time, unsigned wait,
+                                             movement_record_t *record)
+{
+    if (event->active) {
+        if (!held) {
+            return MOVEMENT_EVENT_IN_PROGRESS;
+        }
+        *record = movement_record_with_duration(event->start.stamp, kind, movement_event_elapsed(event, time.at_us));
+        return MOVEMENT_EVENT_SAVE;
+    }
+    if (held) {
+        *record = movement_record_with_duration(time.stamp, kind, 0);
+        return MOVEMENT_EVENT_SAVE;
+    }
+    if (wait) {
+        return MOVEMENT_EVENT_BLOCKED;
+    }
+    *event = (movement_event_t){.start = time, .active = true};
+    return MOVEMENT_EVENT_STARTED;
+}
+
 unsigned movement_slot(uint32_t sequence)
 {
     return (sequence - 1) % MOVEMENT_CAPACITY;
@@ -374,6 +420,29 @@ movement_home_stats_t movement_home_stats(const movement_log_t *log, uint32_t no
     return result;
 }
 
+static void add_duration(movement_duration_stats_t *stats, movement_record_t record)
+{
+    uint16_t seconds = movement_record_duration(record);
+    if (seconds >= MOVEMENT_DURATION_LIMIT) {
+        return;
+    }
+    if (!stats->count || seconds < stats->shortest) {
+        stats->shortest = seconds;
+    }
+    if (seconds > stats->longest) {
+        stats->longest = seconds;
+    }
+    stats->seconds += seconds;
+    ++stats->count;
+}
+
+uint32_t movement_duration_mean_tenths(movement_duration_stats_t stats)
+{
+    _Static_assert((MOVEMENT_DURATION_LIMIT * UINT64_C(10) + 1) * MOVEMENT_CAPACITY <= UINT32_MAX,
+                   "Duration statistics must fit their accumulator");
+    return stats.count ? (stats.seconds * 10 + stats.count / 2) / stats.count : 0;
+}
+
 movement_stats_t movement_range_stats(const movement_log_t *log, movement_range_t range, unsigned bin_seconds)
 {
     movement_stats_t stats = {0};
@@ -389,6 +458,7 @@ movement_stats_t movement_range_stats(const movement_log_t *log, movement_range_
             continue;
         }
         movement_kind_t kind = movement_record_kind(record);
+        add_duration(&stats.duration[kind], record);
         unsigned bin = (record.stamp - range.start) / bin_seconds;
         unsigned count = ++stats.bins[kind][bin];
         if (!stats.total[kind] || record.stamp < stats.first[kind]) {
@@ -548,7 +618,14 @@ static unsigned daily_ordinal(const movement_log_t *log, movement_record_t recor
 static movement_history_t history_page(const movement_log_t *log, movement_range_t range,
                                        movement_filter_t filter, unsigned page, unsigned page_size)
 {
-    movement_history_t result = {.total = history_count(log, range.start, range.end, filter)};
+    movement_history_t result = {0};
+    for (unsigned i = 0; i < log->count; ++i) {
+        movement_record_t record = movement_log_record(log, i);
+        if (history_matches(record, range.start, range.end, filter)) {
+            ++result.total;
+            add_duration(&result.duration[movement_record_kind(record)], record);
+        }
+    }
     if (!result.total) {
         return result;
     }

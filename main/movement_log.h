@@ -46,12 +46,17 @@ enum {
     MOVEMENT_RECORD_HEART_DATA_MASK = 0x7ff,
     MOVEMENT_RECORD_DETAIL_ONLY = 1 << 8,
     MOVEMENT_RECORD_NO_SIGNAL_DATA = UINT8_MAX,
+    MOVEMENT_RECORD_TIMED = 1 << 15,
+    // The all-ones duration indicates an elapsed time at or above this limit.
+    MOVEMENT_DURATION_LIMIT = (1 << 14) - 1,
+    MOVEMENT_DURATION_UNKNOWN = UINT16_MAX,
 };
 
 // Keep 4,096 records and the in-place backup decoder economical on a board without PSRAM.
 typedef struct __attribute__((packed)) {
     uint32_t stamp;
-    // Low two bits are manual record flags. The next eleven store a heart record.
+    // Timed records use bit 0 for the kind and bits 1–14 for elapsed seconds.
+    // Earlier records use the low two bits for manual flags or bits 2–12 for heart data.
     uint16_t flags;
 } movement_record_t;
 
@@ -71,16 +76,22 @@ static inline movement_kind_t movement_record_kind(movement_record_t record)
     return (movement_kind_t)(record.flags & MOVEMENT_KIND_BIT);
 }
 
+static inline bool movement_record_is_timed(movement_record_t record)
+{
+    return (record.flags & MOVEMENT_RECORD_TIMED) != 0;
+}
+
 static inline uint16_t movement_record_automatic_data(movement_record_t record)
 {
-    return record.flags >> MOVEMENT_RECORD_HEART_SHIFT;
+    return movement_record_is_timed(record) ? 0 : record.flags >> MOVEMENT_RECORD_HEART_SHIFT;
 }
 
 static inline movement_record_t movement_record_from_data(uint32_t stamp, uint16_t data)
 {
     return (movement_record_t){
         .stamp = stamp,
-        .flags = data <= MOVEMENT_RECORD_HEART_DATA_MASK ? data << MOVEMENT_RECORD_HEART_SHIFT : UINT16_MAX,
+        .flags = data <= MOVEMENT_RECORD_HEART_DATA_MASK ?
+                 data << MOVEMENT_RECORD_HEART_SHIFT : MOVEMENT_RECORD_TIMED - 1,
     };
 }
 
@@ -94,6 +105,29 @@ movement_record_t movement_record_with_heart(uint32_t stamp, movement_heart_reco
 movement_record_t movement_record_as_detail(movement_record_t record);
 bool movement_record_visible_in_details(movement_record_t record);
 bool movement_record_valid(movement_record_t record);
+uint16_t movement_record_duration(movement_record_t record);
+movement_record_t movement_record_with_duration(uint32_t stamp, movement_kind_t kind, uint32_t seconds);
+
+typedef struct {
+    int64_t at_us;
+    uint32_t stamp;
+    uint32_t subsecond_us;
+} movement_event_time_t;
+
+typedef struct {
+    movement_event_time_t start;
+    bool active;
+} movement_event_t;
+
+typedef enum {
+    MOVEMENT_EVENT_BLOCKED, MOVEMENT_EVENT_STARTED, MOVEMENT_EVENT_IN_PROGRESS, MOVEMENT_EVENT_SAVE,
+} movement_event_action_t;
+
+uint32_t movement_event_elapsed(const movement_event_t *event, int64_t at_us);
+// A save action leaves any timer active until the caller commits the one completed record.
+movement_event_action_t movement_event_press(movement_event_t *event, movement_kind_t kind, bool held,
+                                             movement_event_time_t time, unsigned wait,
+                                             movement_record_t *record);
 
 typedef struct {
     // A zero slot is empty; occupied slots store the timestamp plus one.
@@ -134,12 +168,20 @@ typedef struct {
 } movement_range_t;
 
 typedef struct {
+    uint32_t seconds;
+    uint16_t count, shortest, longest;
+} movement_duration_stats_t;
+
+uint32_t movement_duration_mean_tenths(movement_duration_stats_t stats);
+
+typedef struct {
     unsigned bins[MOVEMENT_KIND_COUNT][MOVEMENT_HOURS_PER_DAY];
     unsigned total[MOVEMENT_KIND_COUNT];
     unsigned fetal_peak, fetal_peak_bin;
     uint32_t first[MOVEMENT_KIND_COUNT], last[MOVEMENT_KIND_COUNT];
     uint32_t contraction_interval;
     bool has_interval;
+    movement_duration_stats_t duration[MOVEMENT_KIND_COUNT];
 } movement_stats_t;
 
 typedef struct {
@@ -155,6 +197,7 @@ typedef struct {
     uint32_t sequences[MOVEMENT_WEB_HISTORY_ROWS];
     unsigned ordinal[MOVEMENT_WEB_HISTORY_ROWS]; // One-based within the record's day and type.
     unsigned page, total, count;
+    movement_duration_stats_t duration[MOVEMENT_KIND_COUNT];
 } movement_history_t;
 
 movement_range_t movement_day_range(int day);

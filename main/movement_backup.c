@@ -7,7 +7,8 @@ static const uint8_t magic[] = {'P', 'A', 'S', 'S', 'T', 'D'};
 enum {
     VERSION_LEGACY = 1, VERSION_TYPED = 2, TD_MOTION_VERSION = 3, TD_REVIEWED_VERSION = 4,
     TD_DETAIL_ONLY_VERSION = 5, TD_HEART_STATUS_VERSION = 6, TD_HEART_ESTIMATED_VERSION = 7,
-    VERSION_TYPED_HEART = 8, VERSION_SEPARATE = 9, LEGACY_BYTES = 4, TYPED_BYTES = 5, HEART_BYTES = 6,
+    VERSION_TYPED_HEART = 8, VERSION_SEPARATE = 9, VERSION_TIMED_SEPARATE = 10, VERSION_TIMED_MIXED = 11,
+    LEGACY_BYTES = 4, TYPED_BYTES = 5, HEART_BYTES = 6,
 };
 #define TD_AUTOMATIC_FIELD UINT32_C(0xffffff00)
 #define TD_DETAIL_ONLY_FIELD UINT32_C(0xfffffe00)
@@ -50,19 +51,25 @@ static movement_record_t in_entry_order(const movement_log_t *log, unsigned inde
     return movement_log_record(log, log->count - 1 - index);
 }
 
-static unsigned record_width(const movement_log_t *log)
+static uint8_t backup_version(const movement_log_t *log)
 {
+    uint8_t version = VERSION_TYPED;
     for (unsigned i = 0; i < log->count; ++i) {
-        if (movement_record_is_heart(in_entry_order(log, i))) {
-            return HEART_BYTES;
+        movement_record_t record = in_entry_order(log, i);
+        if (movement_record_is_timed(record)) {
+            return VERSION_TIMED_MIXED;
+        }
+        if (movement_record_is_heart(record)) {
+            version = VERSION_TYPED_HEART;
         }
     }
-    return TYPED_BYTES;
+    return version;
 }
 
 size_t movement_backup_size(const movement_log_t *log)
 {
-    return MOVEMENT_BACKUP_HEADER_SIZE + record_width(log) * log->count;
+    unsigned width = backup_version(log) == VERSION_TYPED ? TYPED_BYTES : HEART_BYTES;
+    return MOVEMENT_BACKUP_HEADER_SIZE + width * log->count;
 }
 
 bool movement_backup_write(const movement_log_t *log, uint8_t *data, size_t size)
@@ -70,13 +77,14 @@ bool movement_backup_write(const movement_log_t *log, uint8_t *data, size_t size
     if (log->count > MOVEMENT_CAPACITY) {
         return false;
     }
-    unsigned width = record_width(log);
+    uint8_t version = backup_version(log);
+    unsigned width = version == VERSION_TYPED ? TYPED_BYTES : HEART_BYTES;
     if (size != MOVEMENT_BACKUP_HEADER_SIZE + width * log->count) {
         return false;
     }
     uint8_t *payload = data + MOVEMENT_BACKUP_HEADER_SIZE;
     memcpy(data, magic, sizeof(magic));
-    data[6] = width == HEART_BYTES ? VERSION_TYPED_HEART : VERSION_TYPED;
+    data[6] = version;
     data[7] = 0;
     write_u32(data + 8, log->count);
     for (unsigned i = 0; i < log->count; ++i) {
@@ -118,13 +126,19 @@ static movement_record_t decode_fixed_record(const uint8_t *entry, unsigned widt
     return record;
 }
 
+static bool fixed_record_valid(movement_record_t record, uint8_t version)
+{
+    return (version >= VERSION_TIMED_SEPARATE || !movement_record_is_timed(record)) &&
+           movement_record_valid(record);
+}
+
 static bool packed_payload_valid(const uint8_t *payload, size_t size, unsigned entries)
 {
     if (size != HEART_BYTES * entries) {
         return false;
     }
     for (unsigned i = 0; i < entries; ++i) {
-        if (!movement_record_valid(decode_fixed_record(payload + HEART_BYTES * i, HEART_BYTES))) {
+        if (!fixed_record_valid(decode_fixed_record(payload + HEART_BYTES * i, HEART_BYTES), VERSION_TYPED_HEART)) {
             return false;
         }
     }
@@ -132,7 +146,7 @@ static bool packed_payload_valid(const uint8_t *payload, size_t size, unsigned e
 }
 
 static bool read_fixed_records(const uint8_t *payload, unsigned width, unsigned entries,
-                               movement_record_t *records, bool in_place)
+                               uint8_t version, movement_record_t *records, bool in_place)
 {
     if (in_place) {
         // Expand from the end once the packed payload starts at the output.
@@ -141,7 +155,7 @@ static bool read_fixed_records(const uint8_t *payload, unsigned width, unsigned 
     }
     for (unsigned i = entries; i > 0; --i) {
         movement_record_t record = decode_fixed_record(payload + width * (i - 1), width);
-        if (!movement_record_valid(record)) {
+        if (!fixed_record_valid(record, version)) {
             return false;
         }
         records[i - 1] = record;
@@ -223,7 +237,7 @@ static movement_backup_load_t read_td_heart_records(const uint8_t *payload, size
 }
 
 static movement_backup_load_t read_records(const uint8_t *data, size_t size, movement_record_t *records,
-                                            unsigned capacity, unsigned *count)
+                                            unsigned capacity, unsigned *count, bool *td_fetal_projection)
 {
     if (size < MOVEMENT_BACKUP_HEADER_SIZE || size > MOVEMENT_BACKUP_MAX_SIZE ||
         memcmp(data, magic, sizeof(magic)) || data[7]) {
@@ -240,45 +254,49 @@ static movement_backup_load_t read_records(const uint8_t *data, size_t size, mov
         return MOVEMENT_BACKUP_LOAD_INVALID;
     }
     bool in_place = (const void *)records == data;
-    bool valid = false;
+    bool valid = false, td = false;
     if (version == VERSION_LEGACY) {
         valid = payload_size == LEGACY_BYTES * entries &&
-                read_fixed_records(payload, LEGACY_BYTES, entries, records, in_place);
-    } else if (version == VERSION_TYPED_HEART) {
+                read_fixed_records(payload, LEGACY_BYTES, entries, version, records, in_place);
+    } else if (version == VERSION_TYPED_HEART || version == VERSION_TIMED_MIXED) {
         valid = payload_size == HEART_BYTES * entries &&
-                read_fixed_records(payload, HEART_BYTES, entries, records, in_place);
+                read_fixed_records(payload, HEART_BYTES, entries, version, records, in_place);
     } else if (version == VERSION_TYPED && typed_payload_valid(payload, payload_size, entries)) {
         // The two apps share version 2. TD's marker words fail the typed timestamp/flag checks.
-        valid = read_fixed_records(payload, TYPED_BYTES, entries, records, in_place);
+        valid = read_fixed_records(payload, TYPED_BYTES, entries, version, records, in_place);
     } else if (version >= VERSION_TYPED && version <= TD_HEART_ESTIMATED_VERSION) {
         movement_backup_load_t result = read_td_heart_records(payload, payload_size, entries, version, records, in_place);
         if (result != MOVEMENT_BACKUP_LOAD_OK) {
             return result;
         }
+        td = true;
         valid = true;
     }
     if (!valid) {
         return MOVEMENT_BACKUP_LOAD_INVALID;
     }
     *count = entries;
+    if (td_fetal_projection) {
+        *td_fetal_projection = td;
+    }
     return MOVEMENT_BACKUP_LOAD_OK;
 }
 
 bool movement_backup_read(const uint8_t *data, size_t size, movement_record_t *records,
                           unsigned capacity, unsigned *count)
 {
-    return read_records(data, size, records, capacity, count) == MOVEMENT_BACKUP_LOAD_OK;
+    return read_records(data, size, records, capacity, count, NULL) == MOVEMENT_BACKUP_LOAD_OK;
 }
 
 size_t movement_backup_buffer_size(const uint8_t header[MOVEMENT_BACKUP_HEADER_SIZE], size_t file_size)
 {
     if (file_size < MOVEMENT_BACKUP_HEADER_SIZE || file_size > MOVEMENT_BACKUP_MAX_SIZE ||
         memcmp(header, magic, sizeof(magic)) || header[7] ||
-        header[6] < VERSION_LEGACY || header[6] > VERSION_SEPARATE) {
+        header[6] < VERSION_LEGACY || header[6] > VERSION_TIMED_MIXED) {
         return 0;
     }
     uint32_t count = read_u32(header + 8);
-    if (header[6] == VERSION_SEPARATE) {
+    if (header[6] == VERSION_SEPARATE || header[6] == VERSION_TIMED_SEPARATE) {
         unsigned details = (uint16_t)count, monitor = count >> 16;
         if (details > MOVEMENT_CAPACITY || monitor > MOVEMENT_CAPACITY) {
             return 0;
@@ -317,6 +335,7 @@ static bool split_td_records(movement_record_t *records, unsigned count, movemen
     }
     *bundle = (movement_backup_bundle_t){
         .details = records, .detail_count = details, .monitor = records + split, .monitor_count = monitor,
+        .td_fetal_projection = true,
     };
     return true;
 }
@@ -336,11 +355,11 @@ static movement_backup_load_t read_bundle(uint8_t *data, size_t size, movement_b
     }
     movement_record_t *records = (movement_record_t *)data;
     movement_backup_bundle_t result = {.details = records};
-    if (version == VERSION_SEPARATE) {
+    if (version == VERSION_SEPARATE || version == VERSION_TIMED_SEPARATE) {
         unsigned details = (uint16_t)count, monitor = count >> 16;
         if (details > MOVEMENT_CAPACITY || monitor > MOVEMENT_CAPACITY ||
             payload_size != (details + monitor) * HEART_BYTES ||
-            !read_fixed_records(payload, HEART_BYTES, details + monitor, records, true)) {
+            !read_fixed_records(payload, HEART_BYTES, details + monitor, version, records, true)) {
             return MOVEMENT_BACKUP_LOAD_INVALID;
         }
         for (unsigned i = 0; i < details + monitor; ++i) {
@@ -369,7 +388,8 @@ static movement_backup_load_t read_bundle(uint8_t *data, size_t size, movement_b
         return split_td_records(records, count, bundle) ? MOVEMENT_BACKUP_LOAD_OK : MOVEMENT_BACKUP_LOAD_INVALID;
     } else {
         unsigned entries;
-        movement_backup_load_t status = read_records(data, size, records, MOVEMENT_CAPACITY, &entries);
+        movement_backup_load_t status = read_records(data, size, records, MOVEMENT_CAPACITY, &entries,
+                                                     &result.td_fetal_projection);
         if (status != MOVEMENT_BACKUP_LOAD_OK) {
             return status;
         }
@@ -508,20 +528,22 @@ bool movement_backup_scan(const uint8_t *data, size_t size, movement_backup_visi
     }
     uint8_t version = data[6];
     unsigned count = read_u32(data + 8), detail_slots = 0, width = 0;
-    bool yunji_split = version == VERSION_SEPARATE;
+    bool yunji_split = version == VERSION_SEPARATE || version == VERSION_TIMED_SEPARATE;
     if (yunji_split) {
         detail_slots = (uint16_t)count;
         count = detail_slots + (count >> 16);
         width = HEART_BYTES;
-    } else if (version == VERSION_TYPED_HEART && count <= MOVEMENT_CAPACITY &&
-               packed_payload_valid(payload, remaining, count)) {
+    } else if (version == VERSION_TIMED_MIXED ||
+               (version == VERSION_TYPED_HEART && count <= MOVEMENT_CAPACITY &&
+                packed_payload_valid(payload, remaining, count))) {
         width = HEART_BYTES;
     } else if (version == VERSION_TYPED && typed_payload_valid(payload, remaining, count)) {
         width = TYPED_BYTES;
     } else if (version == VERSION_LEGACY) {
         width = LEGACY_BYTES;
     }
-    bool td_split = version == VERSION_TYPED_HEART && !width;
+    bool td = !width;
+    bool td_split = version == VERSION_TYPED_HEART && td;
     if ((width && remaining != width * count) || (!yunji_split && !td_split && count > MOVEMENT_CAPACITY)) {
         return false;
     }
@@ -531,7 +553,7 @@ bool movement_backup_scan(const uint8_t *data, size_t size, movement_backup_visi
         size_t consumed = width;
         if (width) {
             record = decode_fixed_record(payload, width);
-            if (!movement_record_valid(record)) {
+            if (!fixed_record_valid(record, version)) {
                 return false;
             }
         } else {
@@ -551,12 +573,12 @@ bool movement_backup_scan(const uint8_t *data, size_t size, movement_backup_visi
         if (td_split && !original && (monitor || ++detail_slots > MOVEMENT_CAPACITY)) {
             return false;
         }
-        if (original && (monitor == MOVEMENT_CAPACITY || !visit(context, record, true, monitor++))) {
+        if (original && (monitor == MOVEMENT_CAPACITY || !visit(context, record, true, monitor++, td))) {
             return false;
         }
         if (movement_record_visible_in_details(record) && !(original && (td_split || yunji_split))) {
             if (details == MOVEMENT_CAPACITY ||
-                !visit(context, automatic ? movement_record_as_detail(record) : record, false, details++)) {
+                !visit(context, automatic ? movement_record_as_detail(record) : record, false, details++, td)) {
                 return false;
             }
         }
@@ -566,6 +588,7 @@ bool movement_backup_scan(const uint8_t *data, size_t size, movement_backup_visi
 
 typedef struct {
     uint32_t crc, count;
+    bool has_timed;
     movement_backup_send_t send;
     void *context;
 } backup_stream_t;
@@ -602,6 +625,7 @@ static bool stream_records(const movement_log_t *log, bool td, backup_stream_t *
             }
             write_u32(chunk + used + width - LEGACY_BYTES, record.stamp);
         } else {
+            stream->has_timed |= movement_record_is_timed(record);
             write_u32(chunk + used, record.stamp);
             chunk[used + 4] = (uint8_t)record.flags;
             chunk[used + 5] = record.flags >> 8;
@@ -630,7 +654,8 @@ bool movement_backup_stream(const movement_log_t *details, const movement_log_t 
     }
     uint8_t header[MOVEMENT_BACKUP_HEADER_SIZE] = {0};
     memcpy(header, magic, sizeof(magic));
-    header[6] = !td ? VERSION_SEPARATE : format == MOVEMENT_BACKUP_TD && monitor->count ?
+    header[6] = !td ? (stream.has_timed ? VERSION_TIMED_SEPARATE : VERSION_SEPARATE) :
+                format == MOVEMENT_BACKUP_TD && monitor->count ?
                 VERSION_TYPED_HEART : TD_HEART_ESTIMATED_VERSION;
     write_u32(header + 8, td ? stream.count : details->count | (uint32_t)monitor->count << 16);
     write_u32(header + 12, ~stream.crc);
@@ -642,9 +667,12 @@ bool movement_backup_stream(const movement_log_t *details, const movement_log_t 
     return (!include_details || stream_records(details, td, &stream)) && stream_records(monitor, td, &stream);
 }
 
-movement_record_t movement_backup_match_key(movement_record_t record)
+movement_record_t movement_backup_match_key(movement_record_t record, bool td_fetal_projection)
 {
     if (!movement_record_is_heart(record)) {
+        if (td_fetal_projection && movement_record_kind(record) == MOVEMENT_FETAL) {
+            record.flags = MOVEMENT_FETAL;
+        }
         return record;
     }
     movement_heart_record_t heart = movement_record_heart(record);
@@ -668,7 +696,8 @@ static bool confirmed_movement(movement_record_t record)
 }
 
 static movement_backup_merge_t merge_missing(const movement_log_t *log, movement_record_t *records,
-                                             unsigned count, unsigned *missing, movement_backup_reviews_t *reviews)
+                                             unsigned count, unsigned *missing, bool td_fetal_projection,
+                                             movement_backup_reviews_t *reviews)
 {
     *missing = 0;
     if (count > MOVEMENT_CAPACITY) {
@@ -684,7 +713,7 @@ static movement_backup_merge_t merge_missing(const movement_log_t *log, movement
         }
         uint16_t buckets[512] = {0};
         for (unsigned i = count; i > 0; --i) {
-            unsigned bucket = match_bucket(movement_backup_match_key(records[i - 1]));
+            unsigned bucket = match_bucket(movement_backup_match_key(records[i - 1], td_fetal_projection));
             next[i - 1] = buckets[bucket];
             buckets[bucket] = i;
         }
@@ -696,11 +725,11 @@ static movement_backup_merge_t merge_missing(const movement_log_t *log, movement
                 if (reviews && local_saved != (pass == 0)) {
                     continue;
                 }
-                movement_record_t local = movement_backup_match_key(entry);
+                movement_record_t local = movement_backup_match_key(entry, td_fetal_projection);
                 uint16_t *link = &buckets[match_bucket(local)], *match = NULL;
                 while (*link) {
                     unsigned index = *link - 1;
-                    movement_record_t incoming = movement_backup_match_key(records[index]);
+                    movement_record_t incoming = movement_backup_match_key(records[index], td_fetal_projection);
                     if (local.stamp == incoming.stamp && local.flags == incoming.flags) {
                         if (!match) {
                             match = link;
@@ -744,7 +773,13 @@ static movement_backup_merge_t merge_missing(const movement_log_t *log, movement
 movement_backup_merge_t movement_backup_missing(const movement_log_t *log, movement_record_t *records,
                                                  unsigned count, unsigned *missing)
 {
-    return merge_missing(log, records, count, missing, NULL);
+    return merge_missing(log, records, count, missing, false, NULL);
+}
+
+movement_backup_merge_t movement_backup_missing_details(const movement_log_t *log, movement_backup_bundle_t *bundle)
+{
+    return merge_missing(log, bundle->details, bundle->detail_count, &bundle->detail_count,
+                         bundle->td_fetal_projection, NULL);
 }
 
 movement_backup_merge_t movement_backup_missing_monitor(const movement_log_t *log, movement_record_t *records,
@@ -752,5 +787,5 @@ movement_backup_merge_t movement_backup_missing_monitor(const movement_log_t *lo
                                                          movement_backup_reviews_t *reviews)
 {
     *reviews = (movement_backup_reviews_t){0};
-    return merge_missing(log, records, count, missing, reviews);
+    return merge_missing(log, records, count, missing, false, reviews);
 }

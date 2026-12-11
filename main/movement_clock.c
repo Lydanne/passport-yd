@@ -25,7 +25,7 @@ bool movement_clock_parse(const char *data, size_t length, int64_t received_at_u
     return true;
 }
 
-bool movement_clock_at(movement_clock_sample_t sample, int64_t at_us, uint32_t *stamp)
+bool movement_clock_read(movement_clock_sample_t sample, int64_t at_us, uint32_t *stamp, uint32_t *subsecond_us)
 {
     if (at_us < sample.started_at_us) {
         return false;
@@ -36,7 +36,15 @@ bool movement_clock_at(movement_clock_sample_t sample, int64_t at_us, uint32_t *
         return false;
     }
     *stamp = (uint32_t)current;
+    if (subsecond_us) {
+        *subsecond_us = elapsed_us % UINT64_C(1000000);
+    }
     return true;
+}
+
+bool movement_clock_at(movement_clock_sample_t sample, int64_t at_us, uint32_t *stamp)
+{
+    return movement_clock_read(sample, at_us, stamp, NULL);
 }
 
 void movement_clock_arrow(movement_clock_editor_t *editor, bool up, bool held)

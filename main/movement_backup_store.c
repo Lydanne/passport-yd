@@ -72,16 +72,17 @@ static void mark_bit(uint8_t *bits, unsigned index)
     bits[index / 8] |= UINT8_C(1) << (index % 8);
 }
 
-static unsigned match_local(plan_writer_t *writer, movement_record_t record, bool prefer_confirmed)
+static unsigned match_local(plan_writer_t *writer, movement_record_t record, bool prefer_confirmed,
+                            bool td_fetal_projection)
 {
     const movement_log_t *log = writer->log;
-    movement_record_t wanted = movement_backup_match_key(record);
+    movement_record_t wanted = movement_backup_match_key(record, td_fetal_projection);
     unsigned best = log->count;
     for (unsigned i = log->count; i > 0; --i) {
         unsigned offset = i - 1;
         movement_record_t current = movement_log_record(log, offset);
         if (record.stamp != current.stamp || has_bit(writer->local_matched, offset) ||
-            movement_backup_match_key(current).flags != wanted.flags) {
+            movement_backup_match_key(current, td_fetal_projection).flags != wanted.flags) {
             continue;
         }
         if (!prefer_confirmed || movement_record_heart(current).movement_saved) {
@@ -117,7 +118,7 @@ static bool flush_plan(plan_writer_t *writer)
     return writer->error == ESP_OK;
 }
 
-static bool plan_record(void *context, movement_record_t record, bool monitor, unsigned index)
+static bool plan_record(void *context, movement_record_t record, bool monitor, unsigned index, bool td_fetal_projection)
 {
     plan_writer_t *writer = context;
     if (monitor != writer->monitor) {
@@ -129,7 +130,7 @@ static bool plan_record(void *context, movement_record_t record, bool monitor, u
     bool confirmed = monitor && movement_record_heart(record).movement_saved;
     if (writer->confirmed_only) {
         if (confirmed) {
-            unsigned offset = match_local(writer, record, true);
+            unsigned offset = match_local(writer, record, true, td_fetal_projection);
             if (offset != writer->log->count) {
                 mark_bit(writer->incoming_matched, index);
                 if (!movement_record_heart(movement_log_record(writer->log, offset)).movement_saved) {
@@ -141,7 +142,7 @@ static bool plan_record(void *context, movement_record_t record, bool monitor, u
         return true;
     }
     if (confirmed ? has_bit(writer->incoming_matched, index) :
-        match_local(writer, record, false) != writer->log->count) {
+        match_local(writer, record, false, td_fetal_projection) != writer->log->count) {
         return true;
     }
     if (writer->count == MOVEMENT_CAPACITY - writer->log->count ||

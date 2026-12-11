@@ -60,9 +60,10 @@
       padding: .65rem 0;
       border-top: 1px solid #eee2e8;
     }
+    .records li > div:first-child { flex: 1; min-width: 0; overflow-wrap: anywhere; }
     .records time, .records small { display: block; }
     .kind { flex: 0 0 auto; padding: .2rem .55rem; border-radius: .4rem; }
-    .record-actions { display: flex; flex-direction: column; gap: .3rem; }
+    .record-actions { display: flex; flex: 0 0 auto; flex-direction: column; gap: .3rem; }
     .record-actions button { padding: .3rem .45rem; }
     .fetal { color: #842b48; background: #f9e2e9; }
     .contraction { color: #503380; background: #eee7f8; }
@@ -100,8 +101,9 @@
         <button id="clear-date" class="secondary" type="button" hidden>清除日期</button>
         <button id="refresh-records" class="secondary" type="button">刷新</button>
       </div>
+      <div id="duration-summary" class="hint" hidden></div>
       <form id="record-editor" hidden>
-        <label for="record-time">记录时间</label>
+        <label id="record-time-label" for="record-time">记录时间</label>
         <input id="record-time" type="datetime-local" step="1"
                min="2020-01-01T00:00:00" max="2099-12-31T23:59:59" required>
         <div class="actions">
@@ -121,7 +123,7 @@
         <h2 id="export-heading">导出备份</h2>
         <a class="button" href="/backup" download>下载备份</a>
         <a class="button secondary" href="/backup/td/full" download>导出到胎动助手</a>
-        <p class="hint">用于支持拆分备份的新版胎动助手，包含胎动明细和胎心记录。宫缩和「较强」标记请用孕记备份保留。</p>
+        <p class="hint">用于支持拆分备份的新版胎动助手，包含胎动开始时间和胎心记录。时长、宫缩和旧版「较强」标记可用孕记备份保留。</p>
         <a class="button secondary" href="/backup/td" download>下载 TD v0.8 胎心备份</a>
       </section>
       <section aria-labelledby="import-heading">
@@ -188,12 +190,42 @@
       select('show-backup').setAttribute('aria-pressed', String(!showRecords));
     }
 
+    function localTimestamp(stamp) {
+      // The device stores local civil time. Preserve it across phone time zones.
+      return new Date(epoch + stamp * 1000).toISOString().slice(0, 19);
+    }
+
     function formatRecords(entries, revision) {
-      return entries.map(([stamp, flags, bpm, sequence, ordinal]) => {
-        // The device stores local civil time. Preserve it across phone time zones.
-        const timestamp = new Date(epoch + stamp * 1000).toISOString().slice(0, 19);
-        return { timestamp, recordKind: flags & 1, ordinal, bpm, sequence, revision, strong: (flags & 2) !== 0 };
+      return entries.map(([stamp, flags, bpm, sequence, ordinal, duration = null, limited]) => {
+        const timestamp = localTimestamp(stamp);
+        const end = duration !== null && !limited ? localTimestamp(stamp + duration) : null;
+        return { timestamp, end, duration, limited, recordKind: flags & 1, ordinal, bpm,
+          sequence, revision, strong: (flags & 2) !== 0 };
       });
+    }
+
+    function formatDuration(seconds) {
+      if (seconds < 60) return seconds + ' 秒';
+      const hours = Math.floor(seconds / 3600);
+      const minutes = Math.floor(seconds / 60) % 60;
+      const remainder = Math.round((seconds % 60) * 10) / 10;
+      return (hours ? hours + ' 小时 ' : '') + minutes + ' 分 ' + remainder + ' 秒';
+    }
+
+    function renderDurationSummary(durations) {
+      const summary = select('duration-summary');
+      const rows = [];
+      durations.forEach(([count, mean, shortest, longest, totalSeconds], index) => {
+        if (!count) return;
+        const line = document.createElement('div');
+        line.textContent = (index ? '宫缩' : '胎动') + ' · ' + count + ' 笔有时长'
+          + ' · 平均 ' + formatDuration(mean / 10)
+          + ' · 最短 ' + formatDuration(shortest) + ' · 最长 ' + formatDuration(longest)
+          + ' · 累计 ' + formatDuration(totalSeconds);
+        rows.push(line);
+      });
+      summary.replaceChildren(...rows);
+      summary.hidden = !rows.length;
     }
 
     function recordRow(record) {
@@ -203,12 +235,21 @@
       const label = document.createElement('span');
       const note = document.createElement('small');
       time.dateTime = record.timestamp;
-      time.textContent = record.timestamp.replace('T', ' ');
+      time.textContent = (record.duration !== null ? '开始 ' : '') + record.timestamp.replace('T', ' ');
       label.className = record.recordKind ? 'kind contraction' : 'kind fetal';
       label.textContent = record.bpm ? '自动' : (record.recordKind ? '宫缩' : '胎动');
       const annotation = record.bpm ? ' · 自动估计 ' + record.bpm + ' BPM' : (record.strong ? ' · 较强' : '');
       note.textContent = '第 ' + record.ordinal + ' 次' + annotation;
       details.append(time, note);
+      if (record.duration !== null) {
+        if (record.end) {
+          const end = document.createElement('time');
+          end.dateTime = record.end;
+          end.textContent = '结束 ' + record.end.replace('T', ' ');
+          details.insertBefore(end, note);
+        }
+        note.textContent += ' · 时长 ' + formatDuration(record.duration) + (record.limited ? '以上' : '');
+      }
       const actions = document.createElement('div');
       actions.className = 'record-actions';
       const edit = document.createElement('button');
@@ -217,6 +258,7 @@
       edit.disabled = recordChangePending;
       edit.onclick = () => {
         editingRecord = record;
+        select('record-time-label').textContent = record.duration !== null ? '开始时间' : '记录时间';
         select('record-time').value = record.timestamp;
         const editor = select('record-editor');
         editor.hidden = false;
@@ -251,6 +293,7 @@
       closeRecordEditor();
       records = [];
       select('records').replaceChildren();
+      renderDurationSummary([]);
       select('clear-date').hidden = !date.value;
       previous.disabled = next.disabled = true;
       const query = new URLSearchParams({ page });
@@ -271,6 +314,7 @@
         total = data.total;
         recordsPerPage = data.pageSize;
         records = formatRecords(data.entries, response.headers.get('X-Passport-Revision'));
+        renderDurationSummary(data.duration || []);
         renderRecords();
       } catch (error) {
         if (sequence !== recordRequestSequence) return;

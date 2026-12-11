@@ -95,6 +95,79 @@ static void test_aggregates(void)
     assert(movement_range_stats(&log, day_range, MOVEMENT_HOUR).total[MOVEMENT_FETAL] == 2);
 }
 
+static void test_event_timing(void)
+{
+    movement_event_t fetal_event = {0}, contraction_event = {0};
+    movement_record_t completed = {0};
+    uint32_t start = date(2026, 12, 7, 23, 59, 59);
+    movement_event_time_t press = {.stamp = start, .at_us = 1000000};
+    assert(movement_event_press(&fetal_event, MOVEMENT_FETAL, false, press, 1, &completed) ==
+           MOVEMENT_EVENT_BLOCKED && !fetal_event.active);
+    assert(movement_event_press(&fetal_event, MOVEMENT_FETAL, false, press, 0, &completed) ==
+           MOVEMENT_EVENT_STARTED && fetal_event.active);
+    press = (movement_event_time_t){.stamp = start + 1, .at_us = 2000000};
+    assert(movement_event_press(&contraction_event, MOVEMENT_CONTRACTION, false, press, 0, &completed) ==
+           MOVEMENT_EVENT_STARTED && contraction_event.active);
+    press = (movement_event_time_t){.stamp = start + 5, .at_us = 6000000};
+    assert(movement_event_press(&fetal_event, MOVEMENT_FETAL, false, press, 0, &completed) ==
+           MOVEMENT_EVENT_IN_PROGRESS && fetal_event.start.stamp == start);
+    // An ongoing event can finish inside the guard window and after a civil clock change.
+    press = (movement_event_time_t){.at_us = 10100000};
+    assert(movement_event_press(&fetal_event, MOVEMENT_FETAL, true, press, 50, &completed) ==
+           MOVEMENT_EVENT_SAVE && fetal_event.active);
+    assert(completed.stamp == start && movement_record_duration(completed) == 9);
+    assert(movement_record_kind(completed) == MOVEMENT_FETAL && !movement_record_is_heart(completed));
+    fetal_event = (movement_event_t){0};
+    press = (movement_event_time_t){.stamp = start + 20, .at_us = 21000000, .subsecond_us = 750000};
+    assert(movement_event_press(&fetal_event, MOVEMENT_FETAL, true, press, 40, &completed) ==
+           MOVEMENT_EVENT_SAVE && !fetal_event.active);
+    assert(completed.stamp == start + 20 && movement_record_duration(completed) == 0);
+    press = (movement_event_time_t){.at_us = 33500000};
+    assert(movement_event_press(&contraction_event, MOVEMENT_CONTRACTION, true, press, 30, &completed) ==
+           MOVEMENT_EVENT_SAVE);
+    assert(completed.stamp == start + 1 && movement_record_duration(completed) == 31);
+    assert(movement_record_kind(completed) == MOVEMENT_CONTRACTION);
+}
+
+static void test_duration_statistics(void)
+{
+    movement_log_t log = {0};
+    uint32_t midnight = date(2026, 12, 8, 0, 0, 0);
+    assert(movement_log_append(&log, movement_record_with_duration(midnight - 10, MOVEMENT_CONTRACTION, 40)));
+    assert(movement_log_append(&log, movement_record_with_duration(midnight + 15, MOVEMENT_FETAL, 5)));
+    assert(movement_log_append(&log, movement_record_with_duration(midnight + 20, MOVEMENT_FETAL, 0)));
+    assert(movement_log_append(&log, movement_record_with_duration(midnight + 25, MOVEMENT_CONTRACTION, 30)));
+    assert(movement_log_append(&log, (movement_record_t){midnight + 45, MOVEMENT_RECORD_STRONG}));
+    assert(movement_log_append(&log, movement_record_as_detail(movement_record_with_heart(midnight + 60,
+        (movement_heart_record_t){.automatic_bpm = 154, .suspected_movement = true}))));
+    assert(movement_log_append(&log, movement_record_with_duration(midnight + 90, MOVEMENT_FETAL, UINT32_MAX)));
+
+    int day = midnight / MOVEMENT_DAY;
+    movement_range_t today = movement_day_range(day);
+    movement_stats_t stats = movement_range_stats(&log, today, MOVEMENT_HOUR);
+    movement_duration_stats_t duration = stats.duration[MOVEMENT_FETAL];
+    assert(stats.total[MOVEMENT_FETAL] == 4 && stats.total[MOVEMENT_CONTRACTION] == 1);
+    assert(duration.count == 2 && duration.shortest == 0 && duration.longest == 5 && duration.seconds == 5);
+    assert(movement_duration_mean_tenths(duration) == 25);
+    assert(movement_duration_mean_tenths(stats.duration[MOVEMENT_CONTRACTION]) == 300);
+
+    movement_range_t last_hour = movement_recent_range(midnight + 100);
+    stats = movement_range_stats(&log, last_hour, MOVEMENT_HOUR / MOVEMENT_RECENT_BINS);
+    assert(stats.total[MOVEMENT_CONTRACTION] == 2 && stats.contraction_interval == 35);
+    duration = stats.duration[MOVEMENT_CONTRACTION];
+    assert(duration.count == 2 && duration.shortest == 30 && duration.longest == 40 && duration.seconds == 70);
+    assert(movement_duration_mean_tenths(duration) == 350);
+    movement_range_t week = {movement_day_range(day - 6).start, today.end};
+    stats = movement_range_stats(&log, week, MOVEMENT_DAY);
+    assert(stats.bins[MOVEMENT_CONTRACTION][5] == 1 && stats.bins[MOVEMENT_CONTRACTION][6] == 1);
+    assert(movement_duration_mean_tenths(stats.duration[MOVEMENT_CONTRACTION]) == 350);
+
+    movement_history_t filtered = movement_web_history(&log, last_hour, MOVEMENT_FILTER_CONTRACTION, 0);
+    assert(filtered.total == 2 && filtered.duration[MOVEMENT_FETAL].count == 0);
+    assert(filtered.records[1].stamp == midnight - 10 && movement_record_duration(filtered.records[1]) == 40);
+    assert(filtered.duration[MOVEMENT_CONTRACTION].seconds == 70);
+}
+
 static void test_filtered_pagination_at_equal_times(void)
 {
     movement_log_t log = {0};
@@ -295,6 +368,8 @@ int main(void)
 {
     test_calendar();
     test_aggregates();
+    test_event_timing();
+    test_duration_statistics();
     test_filtered_pagination_at_equal_times();
     test_historical_day_spans_and_jumps();
     test_record_guard_window();

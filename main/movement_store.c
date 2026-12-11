@@ -29,9 +29,19 @@
 
 enum { SETTINGS_VERSION_LEGACY = 1, SETTINGS_VERSION_WITH_GUARD = 2, SETTINGS_GUARD_DISABLED = 0x80 };
 enum { SLOT_MASK = MOVEMENT_CAPACITY - 1, RECORD_TAG = 0x800 };
+enum {
+    TIMED_TAG = 0xc00,
+    TIMED_LOW_BITS = 10,
+    TIMED_LOW_MASK = (1 << TIMED_LOW_BITS) - 1,
+    TIMED_SEQUENCE_BITS = 27,
+    TIMED_SEQUENCE_MASK = (1 << TIMED_SEQUENCE_BITS) - 1,
+};
 
 _Static_assert(MOVEMENT_CAPACITY == 4096, "NVS slot keys and tags use twelve bits");
 _Static_assert((unsigned)MOVEMENT_RECORD_HEART_DATA_MASK < RECORD_TAG, "Heart data must fit below the manual tag");
+_Static_assert((TIMED_TAG | TIMED_LOW_MASK) == SLOT_MASK &&
+               TIMED_LOW_BITS + (32 - TIMED_SEQUENCE_BITS) == 15,
+               "Timed encoding must fit the kind and duration in the reused bits");
 
 typedef struct {
     uint16_t hourly_reference;
@@ -90,6 +100,9 @@ static bool decode_record(const char *key, uint64_t value, uint32_t *sequence, m
     uint32_t encoded = value >> 32;
     *sequence = (encoded & ~((uint32_t)SLOT_MASK)) | ((slot + 1) & SLOT_MASK);
     uint32_t tag = encoded ^ *sequence;
+    if (tag >= TIMED_TAG) {
+        *sequence &= TIMED_SEQUENCE_MASK;
+    }
     if (!*sequence) {
         return false;
     }
@@ -98,7 +111,10 @@ static bool decode_record(const char *key, uint64_t value, uint32_t *sequence, m
     if (strcmp(key, canonical)) {
         return false;
     }
-    if (tag & RECORD_TAG) {
+    if (tag >= TIMED_TAG) {
+        uint32_t data = (encoded >> TIMED_SEQUENCE_BITS) << TIMED_LOW_BITS | (tag & TIMED_LOW_MASK);
+        *record = (movement_record_t){.stamp = (uint32_t)value, .flags = MOVEMENT_RECORD_TIMED | data};
+    } else if (tag & RECORD_TAG) {
         uint16_t flags = tag & MOVEMENT_RECORD_FLAGS;
         if (!flags || tag != (RECORD_TAG | flags)) {
             return false;
@@ -964,9 +980,21 @@ static esp_err_t write_record(uint32_t sequence, movement_record_t record)
 {
     char key[5];
     record_key(key, sequence);
-    uint32_t tag = movement_record_is_heart(record) ? movement_record_automatic_data(record) :
-                   record.flags ? RECORD_TAG | record.flags : 0;
-    uint32_t encoded = sequence ^ tag;
+    uint32_t encoded;
+    if (movement_record_is_timed(record)) {
+        if (sequence > TIMED_SEQUENCE_MASK) {
+            return ESP_ERR_INVALID_STATE;
+        }
+        // Keep a timed event atomic in the same NVS entry. The kind and duration
+        // use ten tag bits plus the highest five bits of the sequence word.
+        uint32_t data = record.flags & (MOVEMENT_RECORD_TIMED - 1);
+        encoded = (sequence ^ (TIMED_TAG | (data & TIMED_LOW_MASK))) |
+                  ((data >> TIMED_LOW_BITS) << TIMED_SEQUENCE_BITS);
+    } else {
+        uint32_t tag = movement_record_is_heart(record) ? movement_record_automatic_data(record) :
+                       record.flags ? RECORD_TAG | record.flags : 0;
+        encoded = sequence ^ tag;
+    }
     return nvs_set_u64(s_store, key, (uint64_t)encoded << 32 | record.stamp);
 }
 
@@ -993,6 +1021,9 @@ esp_err_t movement_store_import(movement_log_t *log, const movement_record_t *re
     for (unsigned i = 0; i < count; ++i) {
         if (!movement_record_valid(records[i])) {
             return ESP_ERR_INVALID_ARG;
+        }
+        if (movement_record_is_timed(records[i]) && log->last_sequence + 1 + i > TIMED_SEQUENCE_MASK) {
+            return ESP_ERR_INVALID_SIZE;
         }
     }
     if (!count) {

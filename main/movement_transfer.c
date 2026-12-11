@@ -259,14 +259,27 @@ static esp_err_t serve_records(httpd_req_t *request)
     snprintf(revision, sizeof(revision), "%u", atomic_load(&s_record_revision));
     httpd_resp_set_hdr(request, "X-Passport-Revision", revision);
     httpd_resp_set_type(request, "application/json");
-    char body[80 + MOVEMENT_WEB_HISTORY_ROWS * sizeof(",[4294967295,3,255,4294967295,4096]")];
+    char body[192 + MOVEMENT_WEB_HISTORY_ROWS * sizeof(",[4294967295,3,255,4294967295,4096,65535,1]")];
     size_t used = snprintf(body, sizeof(body), "{\"page\":%u,\"total\":%u,\"pageSize\":%u,\"entries\":[",
                            history.page, history.total, (unsigned)MOVEMENT_WEB_HISTORY_ROWS);
     for (unsigned i = 0; i < history.count; ++i) {
         movement_record_t record = history.records[i];
-        used += snprintf(body + used, sizeof(body) - used, "%s[%" PRIu32 ",%u,%u,%" PRIu32 ",%u]",
-                         i ? "," : "", record.stamp, (unsigned)(record.flags & MOVEMENT_RECORD_FLAGS),
-                         (unsigned)movement_record_heart(record).automatic_bpm, history.sequences[i], history.ordinal[i]);
+        uint16_t seconds = movement_record_duration(record);
+        char duration[sizeof("65535")] = "null";
+        if (seconds != MOVEMENT_DURATION_UNKNOWN) {
+            snprintf(duration, sizeof(duration), "%u", (unsigned)seconds);
+        }
+        unsigned flags = record.flags & (movement_record_is_timed(record) ? MOVEMENT_KIND_BIT : MOVEMENT_RECORD_FLAGS);
+        used += snprintf(body + used, sizeof(body) - used, "%s[%" PRIu32 ",%u,%u,%" PRIu32 ",%u,%s,%u]",
+                         i ? "," : "", record.stamp, flags, (unsigned)movement_record_heart(record).automatic_bpm,
+                         history.sequences[i], history.ordinal[i], duration, (unsigned)(seconds == MOVEMENT_DURATION_LIMIT));
+    }
+    used += snprintf(body + used, sizeof(body) - used, "],\"duration\":[");
+    for (unsigned i = 0; i < MOVEMENT_KIND_COUNT; ++i) {
+        movement_duration_stats_t stats = history.duration[i];
+        used += snprintf(body + used, sizeof(body) - used, "%s[%u,%" PRIu32 ",%u,%u,%" PRIu32 "]",
+                         i ? "," : "", (unsigned)stats.count, movement_duration_mean_tenths(stats),
+                         (unsigned)stats.shortest, (unsigned)stats.longest, stats.seconds);
     }
     snprintf(body + used, sizeof(body) - used, "]}");
     return httpd_resp_sendstr(request, body);
