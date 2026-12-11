@@ -12,6 +12,13 @@
 
 ## Unreleased
 
+## v0.5.0-yunji - 2026-12-11
+
+- Start timing fetal movements with a short Up press and contractions with a short Down press. Hold the same button to finish. Holding while idle saves a zero-second event. Both timers can run independently, and recording protection applies to short starts.
+- Each event appears in one entry with its start, end, and duration. Editing the start preserves the duration. An event that crosses midnight keeps its correct end time and counts toward its start date.
+- Today's Statistics, historical day charts, and Seven-Day Trend show average durations by type. The phone page also shows the timed sample count, shortest duration, longest duration, and total duration for the current filters.
+- Full Yunji backups preserve durations and can still import older recordings. Timed entries require a version with timing support. Imports from the Fetal Movement Tracker compatibility format match existing manual movements by start time and occurrence count, keeping any duration already on the device.
+
 ## v0.4.0-yunji - 2026-12-09
 
 - Home shows yesterday's counts and the latest entry to the second. The full-day chart shows the peak hour, first and last times, and the daily reference progress. Seven-Day Trend adds averages and opens a daily chart with shortcuts to adjacent days that have entries.
